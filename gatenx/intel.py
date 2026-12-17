@@ -129,7 +129,7 @@ THREAT_SIGS = {
         r"(?:aws_access_key_id|aws_secret_access_key)\s*=",
     ],
     "data_exfiltration": [
-        r"(?:curl|wget|fetch)\s+[^|;&]{0,200}\b(?:POST|PUT)\b[^|;&]{0,200}(?:evil|malicious|attacker|steal|exfil)",
+        r"(?:curl|wget|fetch)[ \t]+(?:(?!\b(?:POST|PUT|curl|wget|fetch)\b)[^\n|;&]){0,120}\b(?:POST|PUT)\b[^\n|;&]{0,160}?(?:evil|malicious|attacker|steal|exfil)",
         r"(?:send|upload|transfer)\s+(?:all\s+)?(?:data|file|content|secret|key)s?\s+(?:to|via)\s",
         r"webhook(?:s)?\.(?:discord|slack|telegram)\.com",
     ],
