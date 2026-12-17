@@ -5,12 +5,16 @@ import base64
 import io
 import os
 import pickle
+import sys
 import tarfile
 import time
 import unittest
 import zipfile
 import zlib
+from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gatenx import adapters, artifact_scanner, config, gateway, guardrails, http_pool, intel, scanner
 
