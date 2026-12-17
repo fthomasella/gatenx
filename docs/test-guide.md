@@ -132,15 +132,15 @@ open http://127.0.0.1:9098   # Web Security Console
 ## 7. Automated Test & Benchmark Suites
 
 ```bash
-# Full unit, security, artifact, multi-agent, settings, CLI & audit-regression suite (105 tests):
-python -m unittest \
-  tests/test_audit_regressions.py \
-  tests/test_cli_wizard.py \
-  tests/test_multi_agent.py \
-  tests/test_artifact_defense.py \
-  tests/test_security.py \
-  tests/test_policy_and_arch.py \
-  tests/test_settings_and_openrouter.py -v
+# Full core security, artifact, multi-agent, settings, CLI & audit-regression suites (zero deps):
+for s in test_security.py test_policy_and_arch.py test_artifact_defense.py \
+         test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py \
+         test_audit_regressions.py; do
+  python "tests/$s"
+done
+
+# End-to-end neural + Ollama d3 smoke test:
+python tests/test_e2e.py
 
 # 27-case prompt-injection vs. false-positive benchmark:
 python tests/benchmark_injection.py

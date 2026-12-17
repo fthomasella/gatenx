@@ -4,14 +4,14 @@
 # What this does:
 #   1. Creates a Python virtual environment and installs the `gatenx` CLI (zero core deps)
 #   2. Installs optional neural classifier dependencies (PyTorch or lightweight ONNX)
-#   3. Downloads the HuggingFace model (~350MB, one time)
+#   3. Downloads the HuggingFace model (~600MB PyTorch / ~300MB ONNX, one time)
 #   4. Auto-detects (or pulls) the Ollama d3 decision model & writes balanced settings.json
 #   5. Generates the RFC 5280 HTTPS Scanner CA certificate (~/.content-scanner/ca.pem)
 #   6. Runs all GateNx security, artifact, multi-agent & architecture test suites
 #
 # Usage:
 #   ./setup.sh                    # full setup (PyTorch backend)
-#   ./setup.sh --onnx             # lightweight setup (~200MB ONNX Runtime, no PyTorch)
+#   ./setup.sh --onnx             # lightweight setup (quantized ONNX Runtime, zero PyTorch)
 #   ./setup.sh --skip-model       # core stdlib-only setup (regex + directive mode)
 #   ./setup.sh --skip-tests       # skip the test suite
 
@@ -88,24 +88,28 @@ fi
 # ── 4. Optional: neural classifier support ───────────────────────────
 if [ "$SKIP_MODEL" = false ]; then
   if [ "$USE_ONNX" = true ]; then
-    info "Installing lightweight ONNX Runtime backend (~200MB, no PyTorch)..."
+    info "Installing lightweight ONNX Runtime backend (~330MB, zero PyTorch)..."
     pip install -q -r requirements-onnx.txt
-    ok "Installed: onnxruntime + optimum + transformers"
+    ok "Installed: onnxruntime + transformers + huggingface_hub (zero PyTorch)"
+    MODEL_SIZE_HINT="~300MB quantized ONNX"
+    SETUP_BACKEND="onnx"
   else
-    info "Installing optional PyTorch backend (~2GB — use ./setup.sh --onnx for ~200MB)..."
+    info "Installing optional PyTorch backend (~2GB — use ./setup.sh --onnx for lightweight zero-PyTorch)..."
     pip install -q -r requirements.txt
     ok "Installed: transformers + torch"
+    MODEL_SIZE_HINT="~600MB"
+    SETUP_BACKEND="torch"
   fi
 
   # ── 5. Pre-download HuggingFace model ──────────────────────────────
-  info "Downloading neural classifier (Horizon-Labs/prompt-injection-guard-small, ~350MB)..."
+  info "Downloading neural classifier (Horizon-Labs/prompt-injection-guard-small, $MODEL_SIZE_HINT)..."
   info "  Model:   https://huggingface.co/Horizon-Labs/prompt-injection-guard-small"
   info "  License: Apache 2.0"
-  python3 -c "
-from gatenx.classifier import get_shared_classifier, classify_chunk, active_backend
+  GATENX_BACKEND="$SETUP_BACKEND" python3 -c "
+from gatenx.classifier import get_shared_classifier, classify_chunk, active_backend, last_error
 clf = get_shared_classifier()
 if clf is None:
-    raise SystemExit('Failed to load classifier')
+    raise SystemExit(f'Failed to load classifier: {last_error()}')
 score = classify_chunk('This is a benign connectivity check.', clf=clf)
 print(f'  Model loaded via {active_backend()} backend (benign score={score:.3f})')
 "
@@ -193,6 +197,15 @@ echo "=========================================="
 echo "  Setup complete!"
 echo "=========================================="
 echo ""
+case ":${PATH}:" in
+  *":$HOME/.local/bin:"*) ;;
+  *)
+    warn "\$HOME/.local/bin is not in your PATH yet."
+    echo '       Run once in this shell (or add to ~/.zshrc / ~/.bashrc):'
+    echo '         export PATH="$HOME/.local/bin:$PATH"'
+    echo ""
+    ;;
+esac
 echo "  1) Run the interactive onboarding wizard (checks HTTPS, CA trust, Dashboard & envs):"
 echo ""
 echo "       gatenx --setup"
@@ -209,7 +222,7 @@ echo "       gatenx run --opencode"
 echo "       gatenx run --kimi"
 echo "       gatenx run --<any-cli-tool> [args...]"
 echo ""
-echo "  4) Or paste proxy + HTTPS CA env vars manually (`gatenx run --print-env`):"
+echo '  4) Or paste proxy + HTTPS CA env vars manually (or run `gatenx run --print-env`):'
 echo ""
 echo '       export HTTP_PROXY="http://127.0.0.1:8888" HTTPS_PROXY="http://127.0.0.1:8888"'
 echo '       export http_proxy="http://127.0.0.1:8888" https_proxy="http://127.0.0.1:8888"'
@@ -219,6 +232,8 @@ echo '       export SSL_CERT_FILE="$HOME/.content-scanner/ca-bundle.pem"'
 echo '       export REQUESTS_CA_BUNDLE="$HOME/.content-scanner/ca-bundle.pem"'
 echo '       export CURL_CA_BUNDLE="$HOME/.content-scanner/ca-bundle.pem"'
 echo '       export NODE_EXTRA_CA_CERTS="$HOME/.content-scanner/ca.pem"'
+echo '       export OPENAI_BASE_URL="http://127.0.0.1:9099/v1"'
+echo '       export ANTHROPIC_BASE_URL="http://127.0.0.1:9099"'
 echo ""
 echo "  5) Security Console & CLI Help:"
 echo "       http://127.0.0.1:9098   |   gatenx --help   |   gatenx run --help"

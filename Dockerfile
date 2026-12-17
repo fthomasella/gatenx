@@ -18,12 +18,14 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md LICENSE NOTICE requirements.txt ./
+COPY pyproject.toml README.md LICENSE NOTICE requirements.txt requirements-onnx.txt ./
 COPY gatenx ./gatenx
 COPY policies ./policies
 
 RUN if [ "$INSTALL_NEURAL" = "1" ]; then \
         pip install --no-cache-dir -r requirements.txt; \
+    elif [ "$INSTALL_NEURAL" = "onnx" ]; then \
+        pip install --no-cache-dir -r requirements-onnx.txt; \
     fi \
     && pip install --no-cache-dir --no-deps .
 

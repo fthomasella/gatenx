@@ -157,14 +157,14 @@ Validated on real internet-facing HTTPS targets with strict RFC 5280 TLS MITM (`
 |---|---|---|
 | Python 3.10+ | Core gateway & CLI (stdlib only) | [python.org](https://python.org) |
 | Ollama | Optional `d3` contextual decision model (recommended) | [ollama.com](https://ollama.com) |
-| ~500MB disk | Optional local 141M neural classifier (`--onnx` uses ~200MB) | Downloaded by `./setup.sh` |
+| ~600MB disk | Optional local 141M neural classifier (`--onnx` uses ~300MB quantized, zero PyTorch) | Downloaded by `./setup.sh` |
 
 ### 1. Install
 
 ```bash
 git clone https://github.com/fthomasella/gatenx.git
 cd gatenx
-./setup.sh          # or: ./setup.sh --onnx  (lightweight ~200MB, no PyTorch)
+./setup.sh          # or: ./setup.sh --onnx  (lightweight quantized ONNX, zero PyTorch)
 ```
 
 `./setup.sh` creates `.venv`, installs the global `gatenx` CLI into `~/.local/bin/gatenx`, downloads the neural classifier, auto-detects or pulls Ollama `d3`, writes a balanced `~/.gatenx/settings.json`, and generates the strict RFC 5280 HTTPS CA + combined `ca-bundle.pem`.
@@ -373,15 +373,15 @@ export GATENX_UPSTREAM="http://your-backend:port"
 See [`docs/test-guide.md`](docs/test-guide.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ```bash
-# Run the complete unit, security, artifact, multi-agent, CLI & audit-regression suite (105 tests):
-python -m unittest \
-  tests/test_audit_regressions.py \
-  tests/test_cli_wizard.py \
-  tests/test_multi_agent.py \
-  tests/test_artifact_defense.py \
-  tests/test_security.py \
-  tests/test_policy_and_arch.py \
-  tests/test_settings_and_openrouter.py -v
+# Run all 7 core security, artifact, multi-agent, settings, CLI & audit-regression suites (zero deps):
+for s in test_security.py test_policy_and_arch.py test_artifact_defense.py \
+         test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py \
+         test_audit_regressions.py; do
+  python "tests/$s"
+done
+
+# End-to-end neural + Ollama d3 smoke test:
+python tests/test_e2e.py
 
 # 27-case prompt-injection vs. false-positive benchmark:
 python tests/benchmark_injection.py

@@ -24,7 +24,12 @@ DATA_DIR = Path(
         os.environ.get("GATENX_DATA_DIR", str(Path.home() / ".gatenx")),
     )
 )
-LOG_DIR = Path(os.environ.get("GATENX_LOG_DIR", str(ROOT_DIR / "logs")))
+_DEFAULT_LOG_DIR = (
+    ROOT_DIR / "logs"
+    if (ROOT_DIR / "pyproject.toml").exists()
+    else DATA_DIR / "logs"
+)
+LOG_DIR = Path(os.environ.get("GATENX_LOG_DIR", str(_DEFAULT_LOG_DIR)))
 CA_DIR = Path(
     os.environ.get(
         "GATENX_CA_DIR",

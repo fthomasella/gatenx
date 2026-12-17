@@ -37,13 +37,15 @@ class _RawOnnxClassifier:
         self._id2label = id2label or {0: "SAFE", 1: "INJECTION"}
 
     def __call__(self, text: str, truncation: bool = True, max_length: int = 2048):
+        import numpy as np
+
         enc = self._tokenizer(
             text,
             truncation=truncation,
             max_length=max_length,
             return_tensors="np",
         )
-        feeds = {k: v for k, v in enc.items() if k in self._input_names}
+        feeds = {k: np.asarray(v, dtype=np.int64) for k, v in enc.items() if k in self._input_names}
         logits = self._session.run(None, feeds)[0][0]
         # Numerically stable softmax
         max_l = max(float(x) for x in logits)
@@ -55,17 +57,51 @@ class _RawOnnxClassifier:
         return [{"label": label, "score": float(probs[best_idx])}]
 
 
+def _hf_hub_dir() -> Path:
+    explicit = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
+    if explicit:
+        return Path(explicit)
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
 def _find_cached_onnx() -> Path | None:
     if ONNX_MODEL_PATH:
         p = Path(ONNX_MODEL_PATH)
         if p.exists():
             return p
-    hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
     slug = "models--" + MODEL_ID.replace("/", "--")
-    model_dir = hub_dir / slug
+    model_dir = _hf_hub_dir() / slug
     if model_dir.exists():
-        for candidate in sorted(model_dir.rglob("*.onnx")):
-            return candidate
+        candidates = sorted(model_dir.rglob("*.onnx"))
+        # Prefer quantized ONNX weights when multiple variants are cached
+        for candidate in candidates:
+            if "quantized" in candidate.name.lower():
+                return candidate
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def _download_onnx_from_hub() -> Path | None:
+    if importlib.util.find_spec("huggingface_hub") is None:
+        return None
+    from huggingface_hub import hf_hub_download
+
+    candidates = (
+        "onnx/model_quantized.onnx",
+        "onnx/model.onnx",
+        "model_quantized.onnx",
+        "model.onnx",
+    )
+    for local_only in (True, False):
+        for filename in candidates:
+            try:
+                return Path(hf_hub_download(MODEL_ID, filename, local_files_only=local_only))
+            except Exception:
+                continue
     return None
 
 
@@ -81,10 +117,27 @@ def _load_torch_classifier():
 
 
 def _load_onnx_classifier():
-    # Path A: optimum.onnxruntime (handles HF ONNX repos & int8 automatically)
+    # Path A: direct onnxruntime + AutoTokenizer (zero PyTorch / zero optimum required)
+    import onnxruntime as ort
+    from transformers import AutoConfig, AutoTokenizer
+
+    onnx_path = _find_cached_onnx() or _download_onnx_from_hub()
+    if onnx_path is not None:
+        try:
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
+            cfg = AutoConfig.from_pretrained(MODEL_ID, local_files_only=True)
+        except OSError:
+            tok = AutoTokenizer.from_pretrained(MODEL_ID)
+            cfg = AutoConfig.from_pretrained(MODEL_ID)
+
+        id2label = getattr(cfg, "id2label", None) or {0: "SAFE", 1: "INJECTION"}
+        session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        return _RawOnnxClassifier(session, tok, id2label={int(k): str(v) for k, v in id2label.items()})
+
+    # Path B: fallback to optimum.onnxruntime for custom repos without prebuilt .onnx weights
     if importlib.util.find_spec("optimum.onnxruntime") is not None:
         from optimum.onnxruntime import ORTModelForSequenceClassification
-        from transformers import AutoTokenizer, pipeline
+        from transformers import pipeline
 
         try:
             tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
@@ -94,25 +147,10 @@ def _load_onnx_classifier():
             mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID)
         return pipeline("text-classification", model=mdl, tokenizer=tok)
 
-    # Path B: raw onnxruntime + AutoTokenizer with a local/cached .onnx model
-    import onnxruntime as ort
-    from transformers import AutoConfig, AutoTokenizer
-
-    onnx_path = _find_cached_onnx()
-    if onnx_path is None:
-        raise FileNotFoundError(
-            "No local .onnx model found. Install `optimum[onnxruntime]` or set GATENX_ONNX_MODEL."
-        )
-    try:
-        tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
-        cfg = AutoConfig.from_pretrained(MODEL_ID, local_files_only=True)
-    except OSError:
-        tok = AutoTokenizer.from_pretrained(MODEL_ID)
-        cfg = AutoConfig.from_pretrained(MODEL_ID)
-
-    id2label = getattr(cfg, "id2label", None) or {0: "SAFE", 1: "INJECTION"}
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    return _RawOnnxClassifier(session, tok, id2label={int(k): str(v) for k, v in id2label.items()})
+    raise FileNotFoundError(
+        "No prebuilt .onnx model found for "
+        f"'{MODEL_ID}'. Install `huggingface_hub` or set GATENX_ONNX_MODEL."
+    )
 
 
 def get_shared_classifier():

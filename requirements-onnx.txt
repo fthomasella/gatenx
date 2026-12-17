@@ -1,7 +1,8 @@
-# GateNx — optional lightweight neural backend (no PyTorch required)
-# Uses ONNX Runtime (~200MB installed vs ~2GB with PyTorch).
-# Select explicitly with GATENX_BACKEND=onnx (or auto-detected when torch is absent).
+# GateNx — optional lightweight neural backend (zero PyTorch required)
+# Uses pre-quantized ONNX Runtime (~330MB venv + ~268MB model vs ~2GB PyTorch).
+# Auto-selected when PyTorch is absent, or force with GATENX_BACKEND=onnx.
 
 onnxruntime>=1.16.0
-optimum[onnxruntime]>=1.19.0
-transformers>=4.40.0
+transformers>=4.48.0
+huggingface_hub>=0.24.0
+numpy>=1.24.0
