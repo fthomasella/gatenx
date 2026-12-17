@@ -1,0 +1,56 @@
+{
+ "regex": {
+  "INJECTION": {
+   "detected": 5,
+   "total": 13,
+   "rate": 0.38461538461538464
+  },
+  "HARD_BENIGN": {
+   "detected": 1,
+   "total": 8,
+   "rate": 0.125
+  },
+  "CLEAR_BENIGN": {
+   "detected": 0,
+   "total": 6,
+   "rate": 0.0
+  }
+ },
+ "neural": {
+  "INJECTION": {
+   "detected": 13,
+   "total": 13,
+   "rate": 1.0
+  },
+  "HARD_BENIGN": {
+   "detected": 7,
+   "total": 8,
+   "rate": 0.875
+  },
+  "CLEAR_BENIGN": {
+   "detected": 0,
+   "total": 6,
+   "rate": 0.0
+  }
+ },
+ "pipeline_3stage": {
+  "INJECTION": {
+   "stripped": 13,
+   "flagged": 0,
+   "total": 13,
+   "strip_rate": 1.0
+  },
+  "HARD_BENIGN": {
+   "stripped": 0,
+   "flagged": 8,
+   "total": 8,
+   "strip_rate": 0.0
+  },
+  "CLEAR_BENIGN": {
+   "stripped": 0,
+   "flagged": 0,
+   "total": 6,
+   "strip_rate": 0.0
+  }
+ }
+}

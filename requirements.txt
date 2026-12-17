@@ -1,0 +1,12 @@
+# GateNx — optional dependencies for the neural classifier
+# Core gateway uses Python stdlib only (zero dependencies).
+# These are only needed for the 141M neural classifier.
+
+# HuggingFace transformers + PyTorch (for the neural classifier)
+# ~2GB installed, ~350MB model download on first run
+transformers>=4.40.0
+torch>=2.0.0
+
+# The d3 decision model runs via Ollama (https://ollama.com) — not a pip dependency.
+# After installing Ollama:
+#   ollama pull d3:2b

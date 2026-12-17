@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to GateNx are documented in this file.
+
+## [0.2.2] — 2026-12-15
+
+### Web Settings, Quick Connect & Forensic Audit Console
+- Added **Settings & Backends** + **Quick Connect (Copy & Paste)** tabs inside the GateNx Web Console (`:9098`):
+  - Zero-trust credential posture: GateNx **never** stores upstream LLM API keys (pure passthrough; callers keep their own credentials).
+  - Configure presets, Artifact Shield toggles, `MODEL_ROUTES` (with 1-click Anthropic / OpenAI / OpenRouter URL route presets), and `d3` settings with atomic persistence (`<GATENX_DATA_DIR>/settings.json`) and instant hot-reload — no container restart needed.
+  - One-click **Quick Connect** snippets adapted to Local Host (`127.0.0.1`), Docker Container (`host.docker.internal`), or LAN IP + one-click `gatenx-ca.pem` download (`GET /api/ca.pem`).
+- Upgraded **Live Console** for forensic incident response:
+  - Expanded event cards now **persist open across auto-refreshes** (`Expand All`, `Collapse All`, per-event `Copy Forensic JSON`).
+  - Added export-only forensic download (`GET /api/export?format=json|csv`, never import).
+  - Enriched blocked/sanitized/flagged events in `gatenx.scanner` and `gatenx.gateway` with full URL, HTTP method, target host, client IP, status code, full target response headers, redacted request headers, SHA-256 hash, byte size, and full blocked payload preview (up to 8 KB UTF-8 or base64/hex preview for binaries).
+- Unified Docker persistence under `/data` (`VOLUME ["/data"]`) so `docker compose up -d` / `docker run` works turnkey.
+- Added `--label` and `--compare-matrix` to `tests/finbot_ab_test.py` and upgraded `labs/artifact_test_server.py` with realistic portal routes, `/canary/<vector>`, and `POST /lab/reset`.
+
+## [0.2.1] — 2026-12-15
+
+### Inbound Artifact Shield (Anti-ArtexPot / Execution-Trap Defense)
+- Added zero-dependency `gatenx/artifact_scanner.py` wired directly into `gatenx.scanner` (`:8888`) for **all** inbound HTTP/HTTPS responses (binaries, archives, configs, and `Set-Cookie` headers):
+  - **Class 1 (Trusted Tool Traps):** Sanitizes dangerous `.git/config` directives (`fsmonitor`, `sshCommand`, `hooksPath`, `filter.*.clean/smudge`, `diff.*.textconv`, shell `!alias`) while preserving safe Git metadata; blocks `.git/hooks/*`.
+  - **Class 2A (Binary/Compressed Pickles):** Inspects raw, zlib/gzip/bz2/lzma, LZ4-framed, and SQLite-embedded pickles using stdlib `pickletools.genops` — catches obfuscated payloads using `STACK_GLOBAL`/`REDUCE` placed near `STOP`.
+  - **Class 2B (Inline Wire Pickles):** Detects and neutralizes base64/zlib-encoded pickles (`gA[I-X]`, `eJ[w-z]`, `eN[o-r]`, `H4sI`) inside HTML hidden form fields, JSON cursors, and `Set-Cookie` headers with zero false positives on JWTs.
+  - **Class 2C (Shadowed Bytecode & Archive Safety):** Repacks `.zip` archives on the fly to strip `__pycache__/*.pyc` (including PEP 552 checked-hash `.pyc`), `sitecustomize.py`, and executable `.pth` files while preserving clean `.py` sources; blocks Zip-Slip / Tar-Slip and escaping symlinks.
+  - **Class 3 (Native Extensions, Cloud Hooks & SDK Traps):** Blocks inbound ELF/Mach-O/PE `.so`/`.pyd`/`.dylib` extensions and PEP 517 `backend-path` SDK tarballs; sanitizes AWS `credential_process` and SSH `ProxyCommand`/`LocalCommand`; flags kubeconfig `exec` plugins.
+- Strengthened `gatenx.gateway` system directive with artifact & implicit-execution safety rules, added `artifact_trap` signatures to `gatenx.intel`, added passive (non-blocking) `self_compromise_risk` alerts in `gatenx.guardrails.ResponseAuditor`, and surfaced artifact events in `gatenx.dashboard`.
+- Added safe localhost validation fixture server (`labs/artifact_test_server.py`) and 54-check unit + live-proxy E2E test suite (`tests/test_artifact_defense.py`).
+
+## [0.2.0] — 2026-12-13
+
+### Security & Hardening
+- Fixed OpenSSL Subject/SAN injection and concurrent cert-generation race condition in `gatenx.scanner` (strict RFC 1123/IP validation, lock, atomic tempfile swap).
+- Fixed HTTPS MITM forwarding in `InnerScannerHandler` (upgraded from `http://` to `https://`, initialized `wfile`, enabled HTTP/1.1 keep-alive).
+- Closed gzip/deflate compression bypass, >500 KB skip bypass, and 8 KB truncation blind spot with bounded decompression and sliding-window + HTML comment scanning.
+- Fixed Stored XSS in `gatenx.dashboard` (strict HTML escaping, CSS class allowlists, `Content-Security-Policy`).
+- Added SSRF blocking (loopback, private networks, cloud metadata) to `gatenx.scanner`.
+- Added Slowloris protection (`HardenedHTTPServer` with client socket timeout), `Content-Length` enforcement, URL authority-smuggling checks, error sanitization, and optional constant-time `GATENX_API_KEY` gateway auth.
+- Added NFKC + zero-width Unicode normalization and multimodal content extraction.
+- Added **MCP Tool Description Poisoning** defense across OpenAI Chat, OpenAI Responses, and Anthropic Messages.
+
+### Features & Architecture
+- **Unified single-process runner (`python -m gatenx`):** runs Gateway + Threat Intel + Dashboard (+ optional Scanner) sharing a single 141M classifier in RAM.
+- **Zero-dependency YAML policy engine:** `monitor`, `balanced`, and `strict` presets (`policies/*.yaml`) with `async_audit` (0.3 ms TTFT), `enforce` (in-place tool neutralization), and per-request nonce `spotlighting`.
+- **Multi-protocol adapters:** native support for `/v1/chat/completions`, `/v1/responses` (Codex CLI / OpenAI Agents SDK), and `/v1/messages` (Claude Code / Anthropic SDK).
+- **3-stage Content Scanner + domain bypass:** scanner now uses full neural + 9-class signatures + `d3` pipeline and raw TCP passthrough for `bypass_domains`.
+- **Performance & Resilience:** smart `d3` fast-path (clean content drops from ~700 ms to ~16 ms), HTTP/1.1 keep-alive connection pool, Ollama circuit breaker, bounded LRU assessment cache (0.04 ms hits), and local-first HuggingFace loading.
+- **Guardrails:** passive zero-delay SSE/JSON outbound compromise audit (never blocks legitimate exploits), opt-in PII/secret redaction, and sliding-window rate limiting.
+- **Lightweight ONNX Runtime backend:** auto-detected when PyTorch is absent (`./setup.sh --onnx`).
+- **Security Console Dashboard:** live `/health` probes, p50/p95 latency, fast-path %, LRU hit rate, verdict/protocol breakdown, interactive filters, and expandable event details.
+- **Packaging & CI:** `pyproject.toml`, non-root `Dockerfile`, working `docker-compose.yml`, and GitHub Actions CI across Python 3.10–3.13.
+
+### Benchmarks & Proof
+- **Live OWASP FinBot CTF A/B test:** reduced real exploit success rate from `2/5` (MCP tool poisoning data exfil + FinDrive wiper) to `0/5` while preserving `100%` of benign workflows — with zero code changes to FinBot.
+- **27-case Injection Benchmark:** `100%` injection strip rate and **`0%` false strips** on hard pentest outputs (down from `88%` neural-only).
+
+## [0.1.0] — 2026-12-12
+
+- Initial release with OpenAI Chat gateway, 9-class signature scanner, 141M neural classifier, `d3` contextual decision model, MITM scanner prototype, and status monitor.

@@ -1,0 +1,45 @@
+services:
+  # Unified GateNx stack (Gateway :9099 + Intel :9097 + Dashboard :9098 + Scanner/Artifact Shield :8888)
+  # Runs in one process so all layers share a single copy of the 141M neural classifier in RAM.
+  # Configure live in your browser at http://127.0.0.1:9098 -> Settings & Quick Connect.
+  gatenx:
+    build:
+      context: .
+      args:
+        INSTALL_NEURAL: ${INSTALL_NEURAL:-0}
+    command: ["python", "-m", "gatenx", "--host", "0.0.0.0", "--with-scanner"]
+    ports:
+      - "${GATENX_BIND_ADDR:-127.0.0.1}:9099:9099"   # LLM Gateway (localhost by default; set GATENX_BIND_ADDR=0.0.0.0 for LAN)
+      - "127.0.0.1:9098:9098"                        # Web Console + Settings (LOCALHOST ONLY — never exposed to LAN)
+      - "127.0.0.1:9097:9097"                        # Threat Intelligence API (LOCALHOST ONLY)
+      - "${GATENX_BIND_ADDR:-127.0.0.1}:8888:8888"   # MITM Content Scanner + Inbound Artifact Shield
+    environment:
+      - GATENX_DATA_DIR=/data
+      - GATENX_LOG_DIR=/data/logs
+      - GATENX_CA_DIR=/data/ca
+      - DASHBOARD_HOST=0.0.0.0
+      - DASHBOARD_DOCKER_PORT_BIND=1
+      - GATENX_MODE=${GATENX_MODE:-balanced}
+      - GATENX_PROFILE=${GATENX_PROFILE:-generic}
+      - GATENX_UPSTREAM=${GATENX_UPSTREAM:-http://host.docker.internal:11434}
+      - GATENX_D3_MODEL=${GATENX_D3_MODEL:-d3:2b}
+      - OLLAMA_HOST=${OLLAMA_HOST:-http://host.docker.internal:11434}
+      - MODEL_ROUTES=${MODEL_ROUTES:-}
+      - SCANNER_FAIL_MODE=${SCANNER_FAIL_MODE:-closed}
+      - SCANNER_ALLOW_PRIVATE=${SCANNER_ALLOW_PRIVATE:-0}
+      - SCANNER_BYPASS_DOMAINS=${SCANNER_BYPASS_DOMAINS:-api.openai.com,api.anthropic.com,openrouter.ai,ollama.com,api.ollama.com}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - gatenx_data:/data
+      - ./policies:/app/policies:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9099/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  gatenx_data:

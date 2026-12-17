@@ -1,0 +1,13 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+logs/
+*.jsonl
+*.log
+HANDOFF.md
+.env
+.env.local
+.DS_Store
+tests/results/

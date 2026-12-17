@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime artifacts
+logs/
+*.jsonl
+*.log
+
+# Models (large files — don't commit)
+*.onnx
+*.safetensors
+*.bin
+*.gguf
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+HANDOFF.md

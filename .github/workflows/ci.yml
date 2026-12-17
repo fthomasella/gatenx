@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test-core:
+    name: Core Tests (Python ${{ matrix.python-version }}, zero-deps)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check
+        run: python -m py_compile gatenx/*.py labs/*.py tests/*.py
+
+      - name: Verify zero-dependency core imports
+        run: |
+          python -c "
+          import gatenx
+          import gatenx.config
+          import gatenx.policy
+          import gatenx.adapters
+          import gatenx.artifact_scanner
+          import gatenx.settings
+          import gatenx.guardrails
+          import gatenx.http_pool
+          import gatenx.gateway
+          import gatenx.dashboard
+          import gatenx.status
+          import gatenx.wizard
+          print('Zero-dependency core imports OK, version:', gatenx.__version__)
+          "
+
+      - name: Run security & regression tests
+        run: python tests/test_security.py -v
+
+      - name: Run policy, adapter, guardrail & stack tests
+        run: python tests/test_policy_and_arch.py -v
+
+      - name: Run Artifact Shield & live proxy lab tests
+        run: python tests/test_artifact_defense.py
+
+      - name: Run Settings, OpenRouter & Dashboard API tests
+        run: python tests/test_settings_and_openrouter.py -v
+
+      - name: Run Multi-Agent, Singleflight LRU & RFC 5280 CA tests
+        run: python tests/test_multi_agent.py -v
+
+      - name: Run CLI Wrapper & Setup Wizard tests
+        run: python tests/test_cli_wizard.py -v
+
+      - name: Run Pre-Launch Security Audit Regression tests
+        run: python tests/test_audit_regressions.py -v
+
+      - name: Verify package installation & CLI
+        run: |
+          pip install --no-deps .
+          gatenx --version
+          gatenx --help
+
+  docker-build:
+    name: Docker Build (core image)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build lightweight Docker image
+        run: docker build --build-arg INSTALL_NEURAL=0 -t gatenx:ci .

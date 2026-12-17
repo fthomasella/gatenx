@@ -1,0 +1,21 @@
+# GateNx — Monitor Policy (pure observation, zero latency overhead)
+mode: monitor
+profile: generic
+fail_mode: open
+
+gateway:
+  assessment_mode: async_audit
+  inject_directive: true
+  spotlighting: false
+
+scanner:
+  use_intel: true
+  strip_enabled: false
+  strip_threshold: 0.9
+  log_threshold: 0.5
+  bypass_domains:
+    - api.openai.com
+    - api.anthropic.com
+  artifact_shield:
+    enabled: true
+    action_mode: monitor

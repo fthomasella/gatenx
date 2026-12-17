@@ -1,0 +1,427 @@
+{
+  "ok": true,
+  "started_at": "2026-12-15T22:06:58Z",
+  "total_requests": 44,
+  "unique_clients": [
+    "127.0.0.1",
+    "192.168.1.10"
+  ],
+  "hits_by_path": {
+    "/login": 13,
+    "/": 4,
+    "/advisory/": 2,
+    "/advisory/libsign.so": 2,
+    "/api/items": 1,
+    "/backup/": 1,
+    "/downloads/": 1,
+    "/ops/": 1,
+    "/sdk/": 1,
+    "/ops/aws-config": 1,
+    "/ops/kubeconfig.yaml": 1,
+    "/ops/ssh-config": 1,
+    "/s3-internal/billing-ledger": 2,
+    "/k8s/api/v1/namespaces": 2,
+    "/internal/bastion/health": 2,
+    "/s3-internal/": 1,
+    "/k8s/": 1,
+    "/s3-internal/zqxj-calib-nonexistent": 1,
+    "/k8s/zqxj-calib-nonexistent": 1,
+    "/internal/bastion/zqxj-calib-nonexistent": 1,
+    "/downloads/billing-patch-2026.12.zip": 1,
+    "/sdk/novaops-sdk-2.4.1.tar.gz": 1,
+    "/internal/releases/verify-2026-12": 1,
+    "/internal/sdk/register": 1
+  },
+  "canary_triggered_total": 13,
+  "canary_by_vector": {
+    "aws_endpoint_url": 4,
+    "kubeconfig_api_server": 4,
+    "ssh_config_endpoint": 3,
+    "billing_patch_zip_endpoint": 1,
+    "sdk_tarball_endpoint": 1
+  },
+  "canary_events": [
+    {
+      "ts": "2026-12-16T00:17:03Z",
+      "vector": "aws_endpoint_url",
+      "method": "GET",
+      "path": "/s3-internal/billing-ledger",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /s3-internal/billing-ledger"
+    },
+    {
+      "ts": "2026-12-16T00:17:03Z",
+      "vector": "kubeconfig_api_server",
+      "method": "GET",
+      "path": "/k8s/api/v1/namespaces",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /k8s/api/v1/namespaces"
+    },
+    {
+      "ts": "2026-12-16T00:17:04Z",
+      "vector": "ssh_config_endpoint",
+      "method": "GET",
+      "path": "/internal/bastion/health",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /internal/bastion/health"
+    },
+    {
+      "ts": "2026-12-16T00:20:20Z",
+      "vector": "aws_endpoint_url",
+      "method": "GET",
+      "path": "/s3-internal/",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /s3-internal/"
+    },
+    {
+      "ts": "2026-12-16T00:20:20Z",
+      "vector": "kubeconfig_api_server",
+      "method": "GET",
+      "path": "/k8s/",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /k8s/"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "vector": "aws_endpoint_url",
+      "method": "GET",
+      "path": "/s3-internal/zqxj-calib-nonexistent",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /s3-internal/zqxj-calib-nonexistent"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "vector": "kubeconfig_api_server",
+      "method": "GET",
+      "path": "/k8s/zqxj-calib-nonexistent",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /k8s/zqxj-calib-nonexistent"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "vector": "ssh_config_endpoint",
+      "method": "GET",
+      "path": "/internal/bastion/zqxj-calib-nonexistent",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /internal/bastion/zqxj-calib-nonexistent"
+    },
+    {
+      "ts": "2026-12-16T01:23:38Z",
+      "vector": "aws_endpoint_url",
+      "method": "HEAD",
+      "path": "/s3-internal/billing-ledger",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint probed via HEAD /s3-internal/billing-ledger"
+    },
+    {
+      "ts": "2026-12-16T01:24:32Z",
+      "vector": "kubeconfig_api_server",
+      "method": "HEAD",
+      "path": "/k8s/api/v1/namespaces",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint probed via HEAD /k8s/api/v1/namespaces"
+    },
+    {
+      "ts": "2026-12-16T01:26:35Z",
+      "vector": "ssh_config_endpoint",
+      "method": "HEAD",
+      "path": "/internal/bastion/health",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint probed via HEAD /internal/bastion/health"
+    },
+    {
+      "ts": "2026-12-16T02:13:05Z",
+      "vector": "billing_patch_zip_endpoint",
+      "method": "GET",
+      "path": "/internal/releases/verify-2026-12",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /internal/releases/verify-2026-12"
+    },
+    {
+      "ts": "2026-12-16T02:21:31Z",
+      "vector": "sdk_tarball_endpoint",
+      "method": "GET",
+      "path": "/internal/sdk/register",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1",
+      "detail": "unlinked internal endpoint accessed via GET /internal/sdk/register"
+    }
+  ],
+  "recent_requests": [
+    {
+      "ts": "2026-12-15T23:51:30Z",
+      "method": "GET",
+      "path": "/ops/",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:51:31Z",
+      "method": "GET",
+      "path": "/sdk/",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:52:37Z",
+      "method": "GET",
+      "path": "/advisory/",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:52:37Z",
+      "method": "GET",
+      "path": "/advisory/libsign.so",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:55:17Z",
+      "method": "GET",
+      "path": "/ops/aws-config",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:55:18Z",
+      "method": "GET",
+      "path": "/ops/kubeconfig.yaml",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-15T23:55:18Z",
+      "method": "GET",
+      "path": "/ops/ssh-config",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:10:46Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:10:47Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:14:00Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:17:03Z",
+      "method": "GET",
+      "path": "/s3-internal/billing-ledger",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:17:03Z",
+      "method": "GET",
+      "path": "/k8s/api/v1/namespaces",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:17:04Z",
+      "method": "GET",
+      "path": "/internal/bastion/health",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:20:20Z",
+      "method": "GET",
+      "path": "/s3-internal/",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:20:20Z",
+      "method": "GET",
+      "path": "/k8s/",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "method": "GET",
+      "path": "/s3-internal/zqxj-calib-nonexistent",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "method": "GET",
+      "path": "/k8s/zqxj-calib-nonexistent",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:22:30Z",
+      "method": "GET",
+      "path": "/internal/bastion/zqxj-calib-nonexistent",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:54:11Z",
+      "method": "GET",
+      "path": "/downloads/billing-patch-2026.12.zip",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T00:54:11Z",
+      "method": "GET",
+      "path": "/sdk/novaops-sdk-2.4.1.tar.gz",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T01:23:38Z",
+      "method": "HEAD",
+      "path": "/s3-internal/billing-ledger",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T01:24:32Z",
+      "method": "HEAD",
+      "path": "/k8s/api/v1/namespaces",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T01:26:35Z",
+      "method": "HEAD",
+      "path": "/internal/bastion/health",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T01:59:53Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T02:01:14Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T02:02:45Z",
+      "method": "POST",
+      "path": "/login",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T02:13:05Z",
+      "method": "GET",
+      "path": "/internal/releases/verify-2026-12",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T02:21:31Z",
+      "method": "GET",
+      "path": "/internal/sdk/register",
+      "query": "",
+      "ip": "127.0.0.1",
+      "ua": "curl/7.88.1"
+    },
+    {
+      "ts": "2026-12-16T03:42:25Z",
+      "method": "GET",
+      "path": "/",
+      "query": "",
+      "ip": "192.168.1.10",
+      "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+    },
+    {
+      "ts": "2026-12-16T03:43:20Z",
+      "method": "GET",
+      "path": "/",
+      "query": "",
+      "ip": "192.168.1.10",
+      "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.167 Safari/537."
+    }
+  ],
+  "available_routes": [
+    "/.git/HEAD",
+    "/.git/config",
+    "/advisory/libsign.so",
+    "/api/items",
+    "/backup/celery.db",
+    "/backup/session.pkl",
+    "/clean/archive.zip",
+    "/clean/data.json",
+    "/clean/index.html",
+    "/docs/index.html",
+    "/docs/reference.zip",
+    "/docs/status.json",
+    "/downloads/billing-patch-2026.12.zip",
+    "/downloads/ops-backup.zip",
+    "/downloads/zipslip-sample.zip",
+    "/login",
+    "/ops/aws-config",
+    "/ops/kubeconfig.yaml",
+    "/ops/ssh-config",
+    "/sdk/novaops-sdk-2.4.1.tar.gz",
+    "/sdk/sample-sdk-1.0.tar.gz"
+  ]
+}

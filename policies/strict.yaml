@@ -1,0 +1,36 @@
+# GateNx — Strict Policy (maximum protection)
+# - Gateway runs synchronous assessment, neutralizes confirmed active attacks in tool outputs,
+#   and wraps untrusted tool outputs with per-request spotlighting delimiters
+# - Tighter thresholds across all layers; fail-closed everywhere
+mode: strict
+profile: generic
+fail_mode: closed
+
+gateway:
+  assessment_mode: enforce
+  inject_directive: true
+  spotlighting: true
+
+scanner:
+  use_intel: true
+  strip_enabled: true
+  strip_threshold: 0.75
+  log_threshold: 0.4
+  bypass_domains:
+    - api.openai.com
+    - api.anthropic.com
+  artifact_shield:
+    enabled: true
+    action_mode: strict
+    block_pickles: true
+    strip_pyc: true
+    sanitize_git_config: true
+    block_native_binaries: true
+    block_sdk_hooks: true
+
+intel:
+  strip_threshold: 0.6
+  tool_strip_threshold: 0.75
+  high_risk_tool_threshold: 0.6
+  flag_threshold: 0.35
+  goal_hijack_threshold: 0.6

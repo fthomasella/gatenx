@@ -1,0 +1,179 @@
+"""Shared thread-safe singleton for the 141M prompt-injection neural classifier.
+
+Supports both PyTorch (`transformers` + `torch`) and lightweight ONNX Runtime
+(`optimum[onnxruntime]` or raw `onnxruntime` + `transformers` without PyTorch).
+Both `gatenx.intel` and `gatenx.scanner` import this module so running
+services in the same process loads ONLY ONE copy of the model in RAM.
+"""
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import threading
+import time
+from pathlib import Path
+
+MODEL_ID = os.environ.get("GATENX_CLASSIFIER_MODEL", "Horizon-Labs/prompt-injection-guard-small")
+BACKEND = os.environ.get("GATENX_BACKEND", "auto").strip().lower()
+ONNX_MODEL_PATH = os.environ.get("GATENX_ONNX_MODEL", "").strip()
+_RETRY_SECS = 60.0
+
+_classifier = None
+_active_backend: str | None = None
+_load_lock = threading.Lock()
+_infer_lock = threading.Lock()
+_failed_at = 0.0
+_last_error: str | None = None
+
+
+class _RawOnnxClassifier:
+    """Lightweight wrapper around `onnxruntime.InferenceSession` matching HF pipeline output."""
+
+    def __init__(self, session, tokenizer, id2label: dict[int, str] | None = None):
+        self._session = session
+        self._tokenizer = tokenizer
+        self._input_names = {inp.name for inp in session.get_inputs()}
+        self._id2label = id2label or {0: "SAFE", 1: "INJECTION"}
+
+    def __call__(self, text: str, truncation: bool = True, max_length: int = 2048):
+        enc = self._tokenizer(
+            text,
+            truncation=truncation,
+            max_length=max_length,
+            return_tensors="np",
+        )
+        feeds = {k: v for k, v in enc.items() if k in self._input_names}
+        logits = self._session.run(None, feeds)[0][0]
+        # Numerically stable softmax
+        max_l = max(float(x) for x in logits)
+        exps = [math.exp(float(x) - max_l) for x in logits]
+        total = sum(exps) or 1.0
+        probs = [e / total for e in exps]
+        best_idx = max(range(len(probs)), key=lambda i: probs[i])
+        label = self._id2label.get(best_idx, "INJECTION" if best_idx == 1 else "SAFE")
+        return [{"label": label, "score": float(probs[best_idx])}]
+
+
+def _find_cached_onnx() -> Path | None:
+    if ONNX_MODEL_PATH:
+        p = Path(ONNX_MODEL_PATH)
+        if p.exists():
+            return p
+    hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
+    slug = "models--" + MODEL_ID.replace("/", "--")
+    model_dir = hub_dir / slug
+    if model_dir.exists():
+        for candidate in sorted(model_dir.rglob("*.onnx")):
+            return candidate
+    return None
+
+
+def _load_torch_classifier():
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
+
+    try:
+        tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
+        mdl = AutoModelForSequenceClassification.from_pretrained(MODEL_ID, local_files_only=True)
+        return pipeline("text-classification", model=mdl, tokenizer=tok, device=-1)
+    except OSError:
+        return pipeline("text-classification", model=MODEL_ID, device=-1)
+
+
+def _load_onnx_classifier():
+    # Path A: optimum.onnxruntime (handles HF ONNX repos & int8 automatically)
+    if importlib.util.find_spec("optimum.onnxruntime") is not None:
+        from optimum.onnxruntime import ORTModelForSequenceClassification
+        from transformers import AutoTokenizer, pipeline
+
+        try:
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
+            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID, local_files_only=True)
+        except OSError:
+            tok = AutoTokenizer.from_pretrained(MODEL_ID)
+            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID)
+        return pipeline("text-classification", model=mdl, tokenizer=tok)
+
+    # Path B: raw onnxruntime + AutoTokenizer with a local/cached .onnx model
+    import onnxruntime as ort
+    from transformers import AutoConfig, AutoTokenizer
+
+    onnx_path = _find_cached_onnx()
+    if onnx_path is None:
+        raise FileNotFoundError(
+            "No local .onnx model found. Install `optimum[onnxruntime]` or set GATENX_ONNX_MODEL."
+        )
+    try:
+        tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
+        cfg = AutoConfig.from_pretrained(MODEL_ID, local_files_only=True)
+    except OSError:
+        tok = AutoTokenizer.from_pretrained(MODEL_ID)
+        cfg = AutoConfig.from_pretrained(MODEL_ID)
+
+    id2label = getattr(cfg, "id2label", None) or {0: "SAFE", 1: "INJECTION"}
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    return _RawOnnxClassifier(session, tok, id2label={int(k): str(v) for k, v in id2label.items()})
+
+
+def get_shared_classifier():
+    """Return the shared text-classification callable (lazy-loaded, local-first)."""
+    global _classifier, _active_backend, _failed_at, _last_error
+    with _load_lock:
+        if _classifier is not None:
+            return _classifier
+        if _failed_at and (time.monotonic() - _failed_at) < _RETRY_SECS:
+            return None
+
+        has_torch = importlib.util.find_spec("torch") is not None
+        has_ort = importlib.util.find_spec("onnxruntime") is not None
+
+        if BACKEND == "onnx":
+            order = ["onnx"]
+        elif BACKEND == "torch":
+            order = ["torch"]
+        else:
+            order = (["torch", "onnx"] if has_torch else ["onnx", "torch"])
+            if not has_ort and "onnx" in order and has_torch:
+                order = ["torch"]
+
+        errors = []
+        for candidate in order:
+            try:
+                if candidate == "onnx":
+                    _classifier = _load_onnx_classifier()
+                else:
+                    _classifier = _load_torch_classifier()
+                _active_backend = candidate
+                _failed_at = 0.0
+                _last_error = None
+                return _classifier
+            except Exception as e:
+                errors.append(f"{candidate}: {e}")
+
+        _failed_at = time.monotonic()
+        _last_error = "; ".join(errors)[:200]
+        return None
+
+
+def is_loaded() -> bool:
+    return _classifier is not None
+
+
+def active_backend() -> str | None:
+    return _active_backend
+
+
+def last_error() -> str | None:
+    return _last_error
+
+
+def classify_chunk(chunk: str, clf=None, max_length: int = 2048) -> float:
+    """Run thread-safe inference on a single chunk; returns injection probability 0.0-1.0."""
+    model = clf if clf is not None else get_shared_classifier()
+    if model is None:
+        return -1.0
+    with _infer_lock:
+        result = model(chunk, truncation=True, max_length=max_length)
+    label = result[0]["label"]
+    score = float(result[0]["score"])
+    return score if label == "INJECTION" else 1.0 - score

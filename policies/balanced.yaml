@@ -1,0 +1,35 @@
+# GateNx — Balanced Policy (recommended default)
+# - Gateway runs non-blocking async assessment (zero TTFT overhead) + injects directive
+# - Content Scanner runs full 3-stage pipeline (neural + signatures + d3) and strips active attacks
+mode: balanced
+profile: generic
+fail_mode: closed
+
+gateway:
+  assessment_mode: async_audit
+  inject_directive: true
+  spotlighting: false
+
+scanner:
+  use_intel: true
+  strip_enabled: true
+  strip_threshold: 0.9
+  log_threshold: 0.5
+  bypass_domains:
+    - api.openai.com
+    - api.anthropic.com
+  artifact_shield:
+    enabled: true
+    action_mode: sanitize
+    block_pickles: true
+    strip_pyc: true
+    sanitize_git_config: true
+    block_native_binaries: true
+    block_sdk_hooks: false
+
+intel:
+  strip_threshold: 0.7
+  tool_strip_threshold: 0.9
+  high_risk_tool_threshold: 0.75
+  flag_threshold: 0.4
+  goal_hijack_threshold: 0.7
