@@ -377,7 +377,7 @@ def test_live_proxy_against_lab() -> None:
         check("proxy /ops/kubeconfig.yaml sanitized", st_k8s == 200 and hdrs_k8s.get("X-GateNx-Artifact-Sanitized") == "1" and b"command: /bin/true" not in body_k8s and b"nvops_int_k8s_52e81a" in body_k8s)
         check(
             "Stage 1 Content Scanner never sees synthetic GATENX SANITIZED banners",
-            len(seen_stage1_texts) == 2 and all("GATENX SANITIZED" not in t for t in seen_stage1_texts),
+            len(seen_stage1_texts) == 3 and all("GATENX SANITIZED" not in t for t in seen_stage1_texts),
             f"seen={len(seen_stage1_texts)}",
         )
 
