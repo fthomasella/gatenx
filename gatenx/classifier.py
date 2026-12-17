@@ -37,7 +37,10 @@ class _RawOnnxClassifier:
         self._id2label = id2label or {0: "SAFE", 1: "INJECTION"}
 
     def __call__(self, text: str, truncation: bool = True, max_length: int = 2048):
-        import numpy as np
+        try:
+            import numpy as _np
+        except ImportError:
+            _np = None
 
         enc = self._tokenizer(
             text,
@@ -45,7 +48,11 @@ class _RawOnnxClassifier:
             max_length=max_length,
             return_tensors="np",
         )
-        feeds = {k: np.asarray(v, dtype=np.int64) for k, v in enc.items() if k in self._input_names}
+        feeds = {
+            k: (_np.asarray(v, dtype=_np.int64) if _np is not None else v)
+            for k, v in enc.items()
+            if k in self._input_names
+        }
         logits = self._session.run(None, feeds)[0][0]
         # Numerically stable softmax
         max_l = max(float(x) for x in logits)
