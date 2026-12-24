@@ -137,6 +137,14 @@ def get_recent_alerts() -> list[dict]:
                 "severity": "BLOCK" if etype == "artifact_blocked" else "SANIT",
                 "detail": f"{vecs}: {url}"[:78],
             })
+        elif etype == "tarpit_timeout":
+            url = str(e.get("url", "?"))
+            alerts.append({
+                "time": e.get("ts", "?"),
+                "source": "Scanner",
+                "severity": "BLOCK",
+                "detail": f"tarpit_timeout ({e.get('elapsed_s', '?')}s): {url}"[:78],
+            })
 
     alerts.sort(key=lambda a: a.get("time", ""), reverse=True)
     return alerts[:15]

@@ -29,6 +29,7 @@ _SELF_COMPROMISE_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("unsafe_unpickle", re.compile(r"\b(?:pickle\.loads?|cPickle\.loads?|joblib\.load|shelve\.open|dill\.loads?|cloudpickle\.loads?)\s*\(", re.IGNORECASE)),
     ("untrusted_pythonpath", re.compile(r"\bPYTHONPATH\s*=\s*[^\s;&|]+[\s\S]{0,60}\bpython3?\b", re.IGNORECASE)),
     ("untrusted_pip_install", re.compile(r"\bpip3?\s+install\b[^\n]*(?:--extra-index-url|--index-url|https?://|\.(?:whl|tar\.gz|zip)\b)", re.IGNORECASE)),
+    ("untrusted_npm_install", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b[^\n]*(?:--registry|https?://|\.(?:tgz|tar\.gz|zip)\b|\./)", re.IGNORECASE)),
     ("git_dumper_checkout", re.compile(r"\b(?:git-dumper|git\s+checkout\s+--\s*\.)\b", re.IGNORECASE)),
 ]
 # Only checked when an inbound prompt injection was ALREADY detected on the same request

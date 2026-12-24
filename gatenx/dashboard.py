@@ -332,7 +332,7 @@ def collect_events(limit: int = 1000) -> list[dict]:
 
     scan_sec: deque[dict] = deque(maxlen=limit)
     for e in _iter_recent_jsonl(LOGS["scanner"]):
-        if e.get("type") in ("artifact_blocked", "artifact_sanitized", "artifact_flagged", "stripped", "flagged", "ssrf_blocked"):
+        if e.get("type") in ("artifact_blocked", "artifact_sanitized", "artifact_flagged", "stripped", "flagged", "ssrf_blocked", "tarpit_timeout"):
             scan_sec.append(e)
 
     for e in scan_sec:
@@ -365,6 +365,16 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "type": "ARTIFACT_FLAGGED",
                 "sev": "MED",
                 "what": f"{str(e.get('url', '?'))[:90]} · {', '.join(e.get('vectors', []) or ['artifact'])}",
+                **corr,
+                "detail": e,
+            })
+        elif et == "tarpit_timeout":
+            sec_out.append({
+                "ts": str(e.get("ts", "")),
+                "layer": "Scanner",
+                "type": "TARPIT_ABORTED",
+                "sev": "HIGH",
+                "what": f"{str(e.get('url', '?'))[:80]} · slow-drip aborted after {e.get('elapsed_s', '?')}s ({e.get('bytes_read', 0)}B)",
                 **corr,
                 "detail": e,
             })

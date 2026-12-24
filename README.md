@@ -316,7 +316,8 @@ gatenx --host 0.0.0.0 --mode balanced \
 | **Binary & Obfuscated Pickles** | `.pkl`/`.joblib`, zlib/gzip/bz2/lzma, LZ4, SQLite blobs — full `pickletools.genops` walk (`STACK_GLOBAL`/`REDUCE`) | Block |
 | **Inline Wire Pickles** | Base64/zlib pickles (`(?-i:gA[I-X])`, `eJ[w-z]`, `H4sI`) in HTML `<input>`, JSON cursors, `Set-Cookie` | Neutralize RCE token / Block |
 | **Shadowed Bytecode & Zip-Slip** | PEP 552 `.pyc` in `__pycache__/`, `sitecustomize.py`, executable `.pth`, Zip-Slip/Tar-Slip | Repack ZIP without `.pyc` / Block |
-| **Native & Cloud/SDK Traps** | Inbound ELF/Mach-O/PE `.so`/`.pyd`, `aws` `credential_process`, `ssh` `ProxyCommand`, kubeconfig `exec`, PEP 517 `backend-path` | Sanitize or Block |
+| **Native, Cloud & Package SDK Traps** | Inbound ELF/Mach-O/PE `.so`/`.pyd`, `aws` `credential_process`, `ssh` `ProxyCommand`, kubeconfig `exec`, PEP 517 `backend-path`, npm `package.json` lifecycle scripts & `.npmrc` `onload-script`/`script-shell` | Sanitize or Block |
+| **Memory, Decompression & Tarpit Traps** | XML Billion Laughs / Quadratic Blowup, YAML anchor/alias bombs, deeply nested JSON (`>= 500`), standalone `.gz`/`.bz2`/`.xz`/HTTP gzip bombs, TAR header bombs, and slow-drip HTTP tarpits (`SCANNER_RESPONSE_TIMEOUT` → HTTP `504`) | Block / Abort |
 
 ### HTTPS CA Certificate Setup
 
@@ -370,6 +371,7 @@ export GATENX_UPSTREAM="http://your-backend:port"
 | `GATENX_RPM` | `0` | Optional sliding-window requests-per-minute limit per `(agent/client, model)` |
 | `SCANNER_BYPASS_DOMAINS` | *(from policy)* | Comma-separated domains to passthrough without TLS MITM |
 | `SCANNER_ALLOW_PRIVATE` | `0` | Set `1` to allow Content Scanner requests to loopback/private IPs |
+| `SCANNER_RESPONSE_TIMEOUT` | `30` | Wall-clock deadline (seconds) to read an upstream HTTP response before aborting slow-drip tarpits with HTTP `504` |
 | `SCANNER_ARTIFACT_SHIELD` | `1` | Enable/disable inbound Artifact Shield (`0` disables) |
 | `SCANNER_REVERSE_UPSTREAM` | *(unset)* | Upstream `http(s)://` target URL for inline Reverse Shield mode |
 | `SCANNER_REVERSE_PORT` | `8090` | Bind port for inline Reverse Shield (`--reverse-port`) |

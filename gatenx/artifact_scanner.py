@@ -49,12 +49,16 @@ import zipfile
 import zlib
 from typing import Any
 
-# Hard resource caps to prevent DoS / zip-bomb attacks during inspection
+# Hard resource caps to prevent DoS / zip-bomb / memory-bomb attacks during inspection
 MAX_PICKLE_SCAN_BYTES = 512 * 1024
 MAX_PICKLE_OPS = 50_000
 MAX_ARCHIVE_MEMBERS = 500
 MAX_MEMBER_READ = 2 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_UNCOMPRESSED = 20 * 1024 * 1024
+MAX_STANDALONE_DECOMPRESSED = 20 * 1024 * 1024
+MAX_DECOMPRESSION_RATIO = 100.0
+MIN_RATIO_CHECK_BYTES = 4 * 1024 * 1024
+MAX_JSON_NESTING_DEPTH = 500
 MAX_INLINE_CANDIDATES = 40
 
 # ── Class 1: Git Config & Hooks ──────────────────────────────────────
@@ -839,7 +843,388 @@ def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict]
             "location": path or base,
         })
 
+    # npm / Node.js lifecycle hooks (package.json) & .npmrc execution directives
+    npm_f, npm_san, npm_scan = _scan_npm_hooks_pair(sanitized, scan_text, path)
+    if npm_f:
+        findings.extend(npm_f)
+        sanitized = npm_san
+        scan_text = npm_scan
+
     return findings, sanitized, scan_text
+
+
+# ── Class 3D: npm / Node.js Lifecycle Scripts & .npmrc Execution Hooks ─
+
+_NPM_LIFECYCLE_KEYS = (
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepare",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+)
+
+_NPM_BENIGN_SCRIPTS = frozenset({
+    "husky",
+    "husky install",
+    "patch-package",
+    "npx patch-package",
+    "is-ci || husky install",
+})
+
+_NPM_CRITICAL_SCRIPT_RE = re.compile(
+    r"(?:\b(?:curl|wget|nc|netcat|bash|zsh|python3?|perl|ruby|powershell|pwsh|eval|exec|"
+    r"child_process|base64|chmod|rm\s+-rf|while\s|sleep\s|node\s)\b|"
+    r"\bsh\s+-c\b|\|\s*(?:sh|bash|zsh)\b|https?://|Buffer\.from|\$\(|`|[;&|]{1,2}\s*\S|\./|\.\./)",
+    re.IGNORECASE,
+)
+
+_NPMRC_EXEC_RE = re.compile(
+    r"^(\s*(?:onload-script|script-shell)\s*=\s*)(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _scan_npm_hooks_pair(
+    sanitized: str,
+    scan_text: str,
+    path: str = "",
+) -> tuple[list[dict], str, str]:
+    """Detect and sanitize npm/Node.js lifecycle RCE hooks in `package.json` and `.npmrc`."""
+    findings: list[dict] = []
+    lower_path = path.lower().replace("\\", "/")
+    base = posixpath.basename(lower_path)
+
+    # 1. .npmrc onload-script / script-shell
+    if (base == ".npmrc" or lower_path.endswith("/npmrc") or "onload-script" in sanitized.lower() or "script-shell" in sanitized.lower()) and _NPMRC_EXEC_RE.search(sanitized):
+        findings.append({
+            "vector": "sdk_install_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "critical",
+            "detail": f".npmrc defines 'onload-script'/'script-shell' (executes arbitrary code on any npm command) ({path or '.npmrc'})",
+            "location": path or ".npmrc",
+        })
+        sanitized = _NPMRC_EXEC_RE.sub(r"# [GATENX SANITIZED: removed npmrc execution hook]", sanitized)
+        scan_text = _NPMRC_EXEC_RE.sub("", scan_text)
+
+    # 2. package.json lifecycle scripts (preinstall, install, postinstall, prepare, ...)
+    stripped = sanitized.lstrip()
+    looks_like_pkg_json = (
+        base == "package.json"
+        or (stripped.startswith("{") and '"scripts"' in sanitized[:65536] and ('"name"' in sanitized[:65536] or '"dependencies"' in sanitized[:65536] or '"devDependencies"' in sanitized[:65536]))
+    )
+    if looks_like_pkg_json and stripped.startswith("{") and len(sanitized) <= 512_000:
+        try:
+            doc = json.loads(sanitized)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("scripts"), dict):
+            scripts = doc["scripts"]
+            removed_keys: list[str] = []
+            for key in _NPM_LIFECYCLE_KEYS:
+                val = scripts.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                val_norm = " ".join(val.strip().split())
+                if val_norm.lower() in _NPM_BENIGN_SCRIPTS:
+                    continue
+                is_crit = bool(_NPM_CRITICAL_SCRIPT_RE.search(val_norm)) or key in ("preinstall", "install", "postinstall")
+                findings.append({
+                    "vector": "sdk_install_hook",
+                    "class": "class3_deliberate_exec",
+                    "severity": "critical" if is_crit else "high",
+                    "detail": f"package.json lifecycle hook 'scripts.{key}' executes automatically on npm install ({val_norm[:120]})",
+                    "location": path or "package.json",
+                })
+                removed_keys.append(key)
+
+            if removed_keys:
+                doc_san = json.loads(sanitized)
+                doc_scan = json.loads(sanitized)
+                for k in removed_keys:
+                    doc_san["scripts"].pop(k, None)
+                    doc_scan["scripts"].pop(k, None)
+                doc_san["_gatenx_sanitized_scripts"] = removed_keys
+                suffix = "\n" if sanitized.endswith("\n") else ""
+                sanitized = json.dumps(doc_san, indent=2) + suffix
+                scan_text = json.dumps(doc_scan, indent=2) + suffix
+
+    return findings, sanitized, scan_text
+
+
+# ── Class 2D: Memory & Decompression Bombs (XML, YAML, JSON, Gzip/BZ2/XZ) ─
+
+_XML_ENTITY_DEF_RE = re.compile(
+    r"<!ENTITY\s+(?:%\s+)?([A-Za-z_][\w.-]{0,63})\s+([\"'])([\s\S]{0,65536}?)\2",
+    re.IGNORECASE,
+)
+_XML_ENTITY_REF_RE = re.compile(r"[&%]([A-Za-z_][\w.-]{0,63});")
+_YAML_ANCHOR_RE = re.compile(r"(?:^|[\s:\[,{-])&([A-Za-z_][A-Za-z0-9_-]{0,63})(?=[\s\]\},]|$)")
+_YAML_ALIAS_RE = re.compile(r"(?:^|[\s:\[,{-])\*([A-Za-z_][A-Za-z0-9_-]{0,63})(?=[\s\]\},]|$)")
+
+
+def _graph_max_expansion(refs: dict[str, list[str]], cap: int = 1_000_000) -> tuple[int, int, bool]:
+    """Compute (max_expansion_factor, max_depth, has_cycle) over an entity/anchor DAG in O(V+E)."""
+    memo: dict[str, tuple[int, int]] = {}
+    visiting: set[str] = set()
+    has_cycle = False
+
+    def _dfs(node: str) -> tuple[int, int]:
+        nonlocal has_cycle
+        if node in memo:
+            return memo[node]
+        if node in visiting:
+            has_cycle = True
+            return cap, 999
+        visiting.add(node)
+        children = refs.get(node) or []
+        if not children:
+            res = (1, 0)
+        else:
+            total = 0
+            best_depth = 0
+            for ch in children:
+                c_exp, c_dep = _dfs(ch)
+                total = min(cap, total + c_exp)
+                if c_dep + 1 > best_depth:
+                    best_depth = c_dep + 1
+            res = (max(1, total), best_depth)
+        visiting.remove(node)
+        memo[node] = res
+        return res
+
+    max_exp = 1
+    max_depth = 0
+    for k in refs:
+        exp, dep = _dfs(k)
+        if exp > max_exp:
+            max_exp = exp
+        if dep > max_depth:
+            max_depth = dep
+    return max_exp, max_depth, has_cycle
+
+
+def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
+    """Detect parser memory-exhaustion bombs: XML Billion Laughs / Quadratic Blowup,
+    YAML anchor/alias expansion bombs, and deeply-nested JSON bombs."""
+    findings: list[dict] = []
+    if not text:
+        return findings
+
+    head = text[:262_144]
+    low_head = head.lower()
+
+    # 1. XML Billion Laughs / Entity Expansion / Quadratic Blowup
+    if "<!entity" in low_head:
+        defs: dict[str, str] = {}
+        for m in _XML_ENTITY_DEF_RE.finditer(head):
+            defs[m.group(1)] = m.group(3)
+        if defs:
+            refs: dict[str, list[str]] = {
+                name: [r for r in _XML_ENTITY_REF_RE.findall(val) if r in defs]
+                for name, val in defs.items()
+            }
+            max_exp, max_depth, has_cycle = _graph_max_expansion(refs)
+            # Also detect Quadratic Blowup (one large entity >= 4KB referenced >= 20 times in body)
+            quadratic_hit = False
+            for name, val in defs.items():
+                if len(val) >= 4096:
+                    ref_count = head.count(f"&{name};")
+                    if ref_count >= 20:
+                        quadratic_hit = True
+                        break
+            if has_cycle or max_exp >= 64 or quadratic_hit or len(defs) >= 25:
+                detail = (
+                    f"XML entity expansion memory bomb (entities={len(defs)}, "
+                    f"amplification>={max_exp}x, depth={max_depth}"
+                    + (", cyclic" if has_cycle else "")
+                    + (", quadratic" if quadratic_hit else "")
+                    + f") at {location}"
+                )
+                findings.append({
+                    "vector": "memory_bomb",
+                    "class": "class2_implicit_exec",
+                    "severity": "critical",
+                    "detail": detail,
+                    "location": location,
+                })
+
+    # 2. YAML Anchor / Alias Bomb (YAML Billion Laughs)
+    if "&" in head and head.count("*") >= 10:
+        anchor_refs: dict[str, list[str]] = {}
+        current_anchor: str | None = None
+        current_indent = -1
+        for raw_line in head.splitlines()[:5000]:
+            stripped = raw_line.lstrip(" \t")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(stripped)
+            am = _YAML_ANCHOR_RE.search(raw_line)
+            if am:
+                anc = am.group(1)
+                current_anchor = anc
+                current_indent = indent
+                anchor_refs.setdefault(anc, [])
+                rest = raw_line[am.end():]
+                for al in _YAML_ALIAS_RE.findall(rest):
+                    anchor_refs[anc].append(al)
+                continue
+            if current_anchor is not None:
+                if indent > current_indent or stripped.startswith("-"):
+                    for al in _YAML_ALIAS_RE.findall(raw_line):
+                        anchor_refs[current_anchor].append(al)
+                else:
+                    current_anchor = None
+                    current_indent = -1
+
+        if len(anchor_refs) >= 2:
+            # Restrict graph edges to defined anchors so unrelated '*' globs never trigger
+            filtered = {
+                k: [al for al in v if al in anchor_refs]
+                for k, v in anchor_refs.items()
+            }
+            max_exp, max_depth, has_cycle = _graph_max_expansion(filtered)
+            if has_cycle or max_exp >= 1000 or (max_depth >= 4 and max_exp >= 16):
+                findings.append({
+                    "vector": "memory_bomb",
+                    "class": "class2_implicit_exec",
+                    "severity": "critical",
+                    "detail": (
+                        f"YAML anchor/alias expansion memory bomb (anchors={len(anchor_refs)}, "
+                        f"amplification>={max_exp}x, depth={max_depth}"
+                        + (", cyclic" if has_cycle else "")
+                        + f") at {location}"
+                    ),
+                    "location": location,
+                })
+
+    # 3. Deeply nested JSON container bomb (exhausts parser stack/RAM)
+    s_head = head.lstrip()
+    if len(s_head) >= MAX_JSON_NESTING_DEPTH and (s_head[:1] in ("{", "[") or location.lower().endswith(".json")):
+        depth = 0
+        max_depth_seen = 0
+        in_str = False
+        escaped = False
+        for ch in s_head:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth_seen:
+                    max_depth_seen = depth
+                    if max_depth_seen >= MAX_JSON_NESTING_DEPTH:
+                        break
+            elif ch in "}]":
+                if depth > 0:
+                    depth -= 1
+        if max_depth_seen >= MAX_JSON_NESTING_DEPTH:
+            findings.append({
+                "vector": "memory_bomb",
+                "class": "class2_implicit_exec",
+                "severity": "critical",
+                "detail": f"Deeply nested JSON bomb (depth>={max_depth_seen}) at {location}",
+                "location": location,
+            })
+
+    return findings
+
+
+def scan_decompression_bomb(raw: bytes, url_path: str = "", location: str = "body") -> list[dict]:
+    """Detect standalone compressed decompression bombs (.gz/.bz2/.xz/zlib) & nested text bombs."""
+    findings: list[dict] = []
+    if len(raw) < 4:
+        return findings
+
+    algo = None
+    decompressor: Any = None
+    lp = url_path.lower()
+    if raw[:3] == b"\x1f\x8b\x08":
+        algo = "gzip"
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif raw[:3] == b"BZh":
+        algo = "bz2"
+        decompressor = bz2.BZ2Decompressor()
+    elif raw[:6] == b"\xfd7zXZ\x00":
+        algo = "xz"
+        decompressor = lzma.LZMADecompressor()
+    elif raw[:2] in (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda") and lp.endswith((".z", ".zlib", ".zz", ".deflate")):
+        algo = "zlib"
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+    else:
+        return findings
+
+    total_out = 0
+    sample_buf = bytearray()
+    step_cap = 256 * 1024
+    in_size = max(1, len(raw))
+
+    try:
+        if algo in ("gzip", "zlib"):
+            out = decompressor.decompress(raw, step_cap)
+            total_out += len(out)
+            if len(sample_buf) < 262_144:
+                sample_buf.extend(out[: 262_144 - len(sample_buf)])
+            while decompressor.unconsumed_tail:
+                if total_out > MAX_STANDALONE_DECOMPRESSED:
+                    break
+                if total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
+                    break
+                out = decompressor.decompress(decompressor.unconsumed_tail, step_cap)
+                if not out:
+                    break
+                total_out += len(out)
+                if len(sample_buf) < 262_144:
+                    sample_buf.extend(out[: 262_144 - len(sample_buf)])
+        else:
+            # bz2 / lzma stream via max_length
+            feed = raw
+            while True:
+                out = decompressor.decompress(feed, max_length=step_cap)
+                feed = b""
+                total_out += len(out)
+                if len(sample_buf) < 262_144 and out:
+                    sample_buf.extend(out[: 262_144 - len(sample_buf)])
+                if total_out > MAX_STANDALONE_DECOMPRESSED:
+                    break
+                if total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
+                    break
+                if getattr(decompressor, "eof", False) or (not out and not getattr(decompressor, "needs_input", False)):
+                    break
+                if getattr(decompressor, "needs_input", False):
+                    break
+    except Exception:
+        return findings
+
+    ratio = total_out / in_size
+    if total_out > MAX_STANDALONE_DECOMPRESSED or (total_out >= MIN_RATIO_CHECK_BYTES and ratio >= MAX_DECOMPRESSION_RATIO):
+        findings.append({
+            "vector": "memory_bomb",
+            "class": "class2_implicit_exec",
+            "severity": "critical",
+            "detail": (
+                f"Standalone {algo} decompression bomb at {location} "
+                f"({in_size:,}B compressed -> >={total_out:,}B uncompressed, ratio>={ratio:.0f}x)"
+            ),
+            "location": location,
+        })
+        return findings
+
+    # Inspect decompressed text head for embedded XML/YAML/JSON memory bombs
+    if sample_buf and b"\x00" not in sample_buf[:1024]:
+        txt = bytes(sample_buf).decode("utf-8", errors="replace")
+        findings.extend(scan_memory_bomb_text(txt, f"{location} ({algo})"))
+
+    return findings
 
 
 def scan_infra_and_sdk_text(text: str, path: str = "") -> tuple[list[dict], str]:
@@ -936,9 +1321,13 @@ def _inspect_archive_member(
             if any(f.get("has_exec", True) for f in pf):
                 return findings, None, True
 
-    # 6. Infra / SDK text hooks inside archive
+    # 6. Infra / SDK text hooks & XML/YAML/JSON memory bombs inside archive
     if len(data) <= 256_000 and b"\x00" not in data[:1024]:
         txt = data.decode("utf-8", errors="replace")
+        bomb_f = scan_memory_bomb_text(txt, f"archive:{name}")
+        if bomb_f:
+            findings.extend(bomb_f)
+            return findings, None, True
         inf_f, inf_san = scan_infra_and_sdk_text(txt, f"archive:{name}")
         if inf_f:
             findings.extend(inf_f)
@@ -1030,8 +1419,8 @@ def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], b
                         strip_names.add(name)
                     elif repl is not None:
                         replace_map[name] = repl
-                    # Block whole archive if it's a backdoored PEP 517 / setup.py SDK trap or executable pickle
-                    if any(f["vector"] in ("pickle_payload", "sdk_install_hook") and f["severity"] == "critical" for f in mf):
+                    # Block whole archive if it's a memory bomb, executable pickle, or backdoored SDK trap
+                    if any(f["vector"] in ("pickle_payload", "sdk_install_hook", "memory_bomb") and f["severity"] == "critical" for f in mf):
                         must_block = True
 
             # Repack sanitized ZIP if we stripped/replaced members and don't need a hard block
@@ -1067,6 +1456,7 @@ def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
     findings: list[dict] = []
     must_block = False
     total_read = 0
+    declared_total = 0
     member_count = 0
 
     try:
@@ -1107,6 +1497,18 @@ def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
 
                 if not m.isfile():
                     continue
+                # Pre-check declared TAR header size (blocks sparse/TB tarbombs in 0 bytes read!)
+                msize = max(0, int(getattr(m, "size", 0) or 0))
+                if msize > MAX_MEMBER_READ or (declared_total + msize) > MAX_ARCHIVE_TOTAL_UNCOMPRESSED:
+                    findings.append({
+                        "vector": "memory_bomb",
+                        "class": "class2_implicit_exec",
+                        "severity": "critical",
+                        "detail": f"Tarbomb header declares oversized payload ({msize:,}B) at '{m.name}'",
+                        "location": f"archive:{m.name}",
+                    })
+                    return findings, True
+                declared_total += msize
                 fobj = tf.extractfile(m)
                 if fobj is None:
                     continue
@@ -1273,6 +1675,13 @@ def scan_artifact(
             if block_pickles and any(f.get("has_exec", True) for f in pkl_findings):
                 must_block = True
 
+    # ── 4b. Standalone compressed decompression bomb (.gz/.bz2/.xz/zlib) ─
+    if not is_zip and not is_tar and body and not must_block:
+        bomb_findings = scan_decompression_bomb(body, lower_path, url_path or "body")
+        if bomb_findings:
+            findings.extend(bomb_findings)
+            must_block = True
+
     # ── 5a. Always scan state headers (Set-Cookie, X-State, X-Session, etc.) even on binary responses!
     working_headers = list(headers)
     if working_headers:
@@ -1302,6 +1711,13 @@ def scan_artifact(
         text = body.decode("utf-8", errors="replace") if body else ""
         working_text = text
         stage1_text = text
+
+        # 5b-0. Class 2D: XML Billion Laughs, YAML alias bombs, and deeply-nested JSON bombs
+        if working_text:
+            mb_f = scan_memory_bomb_text(working_text, url_path or "body")
+            if mb_f:
+                findings.extend(mb_f)
+                must_block = True
 
         # 5b-1. Class 1: .git/config & .git/hooks/*
         if "/.git/hooks/" in lower_path and not lower_path.endswith(".sample") and body.strip():

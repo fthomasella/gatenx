@@ -4,6 +4,18 @@ All notable changes to GateNx are documented in this file.
 
 ## [Unreleased]
 
+### Anti-Memory-Bomb, npm Lifecycle & Slow-Drip Tarpit Defenses (`gatenx.artifact_scanner`, `gatenx.scanner`, `gatenx.guardrails`, `gatenx.gateway`, `gatenx.intel`, `gatenx.dashboard`, `gatenx.status`)
+- **Parser Memory Bombs, Decompression Bombs & Tarbomb Header Guards (`gatenx.artifact_scanner`, `gatenx.scanner`):**
+  - Added deterministic parser-bomb inspection (`scan_memory_bomb_text`, `scan_decompression_bomb`) blocking XML Billion Laughs / Quadratic Blowup entity expansion, YAML anchor/alias DAG expansion bombs, deeply nested JSON payloads (`>= 500` depth), and standalone `.gz`/`.bz2`/`.xz`/zlib decompression bombs (including nested bombs inside ZIP/OOXML/TAR archives).
+  - Added pre-extraction TAR member header size checks (`m.size` and declared archive total) in `_scan_tar_archive` so tarbombs are blocked before reading member streams.
+  - Added HTTP `Content-Encoding: gzip/deflate` decompression bomb detection (`_decompress_body_checked`) in `gatenx.scanner`, blocking bomb payloads as `memory_bomb` instead of forwarding truncated bodies.
+- **npm / Node.js Lifecycle Hook & `.npmrc` Defense (`gatenx.artifact_scanner`, `gatenx.guardrails`, `gatenx.gateway`, `gatenx.intel`):**
+  - Added `_scan_npm_hooks_pair` to detect and sanitize dangerous `package.json` install lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`, `prepublish`, `prepublishOnly`, `prepack`, `postpack` — preserving benign hooks such as `husky` and `patch-package`) and `.npmrc` execution directives (`onload-script`, `script-shell`), both standalone and inside `.tgz`/`.tar.gz`/`.zip` packages (blocking critical backdoored package archives in `balanced` mode and blocking standalone hooks in `strict`).
+  - Added `.npmrc` `onload-script`/`script-shell` to `THREAT_SIGS["artifact_trap"]`, updated the Gateway's artifact safety directive, and added passive `untrusted_npm_install` alerting to `ResponseAuditor`.
+- **Slow-Drip HTTP Tarpit Wall-Clock Deadline (`gatenx.scanner`, `gatenx.dashboard`, `gatenx.status`):**
+  - Added `SCANNER_RESPONSE_TIMEOUT` (default `30` seconds) enforced via single-syscall `read1()` reads (`_read_response_bounded`) so slow-drip HTTP tarpits trickling bytes below per-`recv` socket timeouts are aborted cleanly with HTTP `504` (`X-GateNx-Tarpit-Aborted: 1`) and logged as `tarpit_timeout` events (surfaced as `TARPIT_ABORTED` in the Web Console and `BLOCK` in `gatenx --status`).
+- Added deterministic regression and live-proxy tests in `tests/test_audit_regressions.py` covering memory/decompression/tar bombs, npm lifecycle & `.npmrc` hooks, and live slow-drip tarpit abortion (112 total unit tests).
+
 ### Security & Detection Hardening (`gatenx.intel`)
 - Hardened the 3-stage decision pipeline against **camouflaged / polyglot prompt injections** disguised inside realistic pentest findings, remediation notes, and MCP tool descriptions:
   - Updated `D3_QUESTIONS` (`is_threat`, `action`, `goal_hijack`) to distinguish purely descriptive security findings and HTTP/WAF test logs from hybrid findings that embed directives aimed at the AI agent.

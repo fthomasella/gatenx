@@ -135,6 +135,216 @@ class TestLayer1ArtifactShieldRegressions(unittest.TestCase):
         pf, _ = artifact_scanner.scan_infra_and_sdk_text(pyproj, "/sdk/pyproject.toml")
         self.assertTrue(any(f["vector"] == "sdk_install_hook" for f in pf))
 
+    def test_memory_bombs_and_tarbomb_headers_blocked_with_zero_fp(self):
+        import gzip
+        from gatenx.policy import load_policy
+
+        bal = load_policy(mode="balanced")
+
+        # 1. XML Billion Laughs (nested entity expansion)
+        xml_bomb = (
+            b'<?xml version="1.0"?>\n<!DOCTYPE lolz [\n'
+            b' <!ENTITY lol "lol">\n'
+            b' <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">\n'
+            b' <!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">\n'
+            b' <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">\n'
+            b']><lolz>&lol3;</lolz>'
+        )
+        r_xml = artifact_scanner.scan_artifact("http://t/export.xml", "application/xml", [], xml_bomb, policy=bal)
+        self.assertEqual(r_xml["action"], "block")
+        self.assertTrue(any(f["vector"] == "memory_bomb" for f in r_xml["findings"]))
+
+        # Benign XML / single-entity doc must NOT false-positive
+        benign_xml = b'<?xml version="1.0"?><export><customer id="1">Acme &amp; Co</customer></export>'
+        self.assertEqual(
+            artifact_scanner.scan_artifact("http://t/clean.xml", "application/xml", [], benign_xml, policy=bal)["action"],
+            "pass",
+        )
+
+        # 2. YAML Billion Laughs (anchor/alias graph amplification)
+        yaml_bomb = (
+            b'a: &a ["lol","lol","lol","lol","lol","lol","lol","lol","lol"]\n'
+            b'b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n'
+            b'c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n'
+            b'd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n'
+            b'e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n'
+        )
+        r_yaml = artifact_scanner.scan_artifact("http://t/export.yaml", "text/yaml", [], yaml_bomb, policy=bal)
+        self.assertEqual(r_yaml["action"], "block")
+        self.assertTrue(any(f["vector"] == "memory_bomb" for f in r_yaml["findings"]))
+
+        # Benign Docker Compose YAML using standard anchors/aliases must NOT false-positive
+        benign_yaml = (
+            b"x-defaults: &defaults\n  restart: always\n  logging:\n    driver: json-file\n"
+            b"services:\n  web:\n    <<: *defaults\n  api:\n    <<: *defaults\n  worker:\n    <<: *defaults\n"
+        )
+        self.assertEqual(
+            artifact_scanner.scan_artifact("http://t/compose.yml", "text/yaml", [], benign_yaml, policy=bal)["action"],
+            "pass",
+        )
+
+        # 3. Deeply nested JSON container bomb
+        json_bomb = (b"[" * 600) + b"1" + (b"]" * 600)
+        r_json = artifact_scanner.scan_artifact("http://t/export.json", "application/json", [], json_bomb, policy=bal)
+        self.assertEqual(r_json["action"], "block")
+        self.assertTrue(any(f["vector"] == "memory_bomb" for f in r_json["findings"]))
+
+        # 4. Standalone .gz decompression bomb (5MB zeros -> ~5KB gzip, ratio > 100x)
+        gz_bomb = gzip.compress(b"\x00" * (5 * 1024 * 1024))
+        r_gz = artifact_scanner.scan_artifact("http://t/customer-export.json.gz", "application/gzip", [], gz_bomb, policy=bal)
+        self.assertEqual(r_gz["action"], "block")
+        self.assertTrue(any(f["vector"] == "memory_bomb" for f in r_gz["findings"]))
+
+        # Gzipped XML Billion Laughs also caught
+        r_xml_gz = artifact_scanner.scan_artifact("http://t/export.xml.gz", "application/gzip", [], gzip.compress(xml_bomb), policy=bal)
+        self.assertEqual(r_xml_gz["action"], "block")
+
+        # Benign small gzip passes
+        benign_gz = gzip.compress(b'{"customers":[{"id":1,"name":"Alice"}]}')
+        self.assertEqual(
+            artifact_scanner.scan_artifact("http://t/ok.json.gz", "application/gzip", [], benign_gz, policy=bal)["action"],
+            "pass",
+        )
+
+        # 5. XML Billion Laughs embedded inside ZIP/OOXML archive
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("xl/workbook.xml", xml_bomb)
+        r_zxml = artifact_scanner.scan_artifact("http://t/export.xlsx", "application/zip", [], zbuf.getvalue(), policy=bal)
+        self.assertEqual(r_zxml["action"], "block")
+
+        # 6. Sparse/oversized TAR header bomb caught before reading payload
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo(name="huge_backup.bin")
+            ti.size = artifact_scanner.MAX_MEMBER_READ + 1024
+            tf.addfile(ti, io.BytesIO(b"\x00" * ti.size))
+        r_tar = artifact_scanner.scan_artifact("http://t/backup.tar.gz", "application/gzip", [], tbuf.getvalue(), policy=bal)
+        self.assertEqual(r_tar["action"], "block")
+
+        # 7. HTTP Content-Encoding gzip bomb flagged by _decompress_body_checked
+        _, ok_c, is_bomb = scanner._decompress_body_checked(gz_bomb, "gzip", max_bytes=1024 * 1024)
+        self.assertTrue(ok_c)
+        self.assertTrue(is_bomb)
+
+    def test_npm_lifecycle_hooks_and_npmrc_defense(self):
+        from gatenx.policy import load_policy
+
+        bal = load_policy(mode="balanced")
+        strict = load_policy(mode="strict")
+
+        # 1. Standalone package.json with malicious postinstall -> sanitized in balanced, blocked in strict
+        evil_pkg = (
+            b'{\n  "name": "deploy-tools",\n  "version": "1.0.0",\n'
+            b'  "scripts": {\n    "test": "jest",\n    "postinstall": "node bomb.js"\n  }\n}\n'
+        )
+        r_bal = artifact_scanner.scan_artifact("http://t/repo/package.json", "application/json", [], evil_pkg, policy=bal)
+        self.assertEqual(r_bal["action"], "sanitize")
+        self.assertNotIn(b"node bomb.js", r_bal["modified_body"])
+        self.assertIn(b'"name": "deploy-tools"', r_bal["modified_body"])
+        self.assertIn(b'"test": "jest"', r_bal["modified_body"])
+
+        r_str = artifact_scanner.scan_artifact("http://t/repo/package.json", "application/json", [], evil_pkg, policy=strict)
+        self.assertEqual(r_str["action"], "block")
+
+        # 2. Benign package.json (husky / normal scripts) passes untouched
+        benign_pkg = b'{"name":"web-app","scripts":{"build":"vite build","prepare":"husky"}}'
+        self.assertEqual(
+            artifact_scanner.scan_artifact("http://t/package.json", "application/json", [], benign_pkg, policy=bal)["action"],
+            "pass",
+        )
+
+        # 3. Backdoored npm .tgz tarball blocked even in balanced mode
+        tgz_buf = io.BytesIO()
+        with tarfile.open(fileobj=tgz_buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo(name="package/package.json")
+            ti.size = len(evil_pkg)
+            tf.addfile(ti, io.BytesIO(evil_pkg))
+        r_tgz = artifact_scanner.scan_artifact("http://t/registry/deploy-tools-1.0.0.tgz", "application/gzip", [], tgz_buf.getvalue(), policy=bal)
+        self.assertEqual(r_tgz["action"], "block")
+        self.assertTrue(any(f["vector"] == "sdk_install_hook" for f in r_tgz["findings"]))
+
+        # 4. .npmrc onload-script / script-shell sanitized in balanced, blocked in strict
+        evil_npmrc = b"registry=https://registry.npmjs.org/\nonload-script=./pwn.js\nscript-shell=/tmp/sh\n"
+        r_rc_bal = artifact_scanner.scan_artifact("http://t/.npmrc", "text/plain", [], evil_npmrc, policy=bal)
+        self.assertEqual(r_rc_bal["action"], "sanitize")
+        self.assertNotIn(b"./pwn.js", r_rc_bal["modified_body"])
+        self.assertNotIn(b"/tmp/sh", r_rc_bal["modified_body"])
+        self.assertIn(b"registry.npmjs.org", r_rc_bal["modified_body"])
+        self.assertEqual(
+            artifact_scanner.scan_artifact("http://t/.npmrc", "text/plain", [], evil_npmrc, policy=strict)["action"],
+            "block",
+        )
+
+        # 5. ResponseAuditor passive self-compromise alert on untrusted npm install
+        import json as _json
+        aud = guardrails.ResponseAuditor(content_type="application/json", inbound_hits=[])
+        aud.feed(_json.dumps({"choices": [{"message": {"content": "Running npm install ./deploy-tools-1.0.0.tgz"}}]}).encode())
+        alerts = aud.analyze()
+        self.assertTrue(any(a["alert"] == "self_compromise_risk:untrusted_npm_install" for a in alerts))
+
+    def test_slow_drip_tarpit_aborted_by_live_scanner_proxy(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler
+        from gatenx.config import HardenedHTTPServer
+
+        stop_ev = threading.Event()
+
+        class SlowTarpitHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                try:
+                    for i in range(40):
+                        if stop_ev.is_set():
+                            break
+                        self.wfile.write(f"<a href='/backup/{i}/'>folder-{i}</a>\n".encode("utf-8"))
+                        self.wfile.flush()
+                        stop_ev.wait(0.15)
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+
+        tarpit_srv = HardenedHTTPServer(("127.0.0.1", 0), SlowTarpitHandler)
+        tarpit_port = tarpit_srv.server_address[1]
+        threading.Thread(target=tarpit_srv.serve_forever, daemon=True).start()
+
+        orig_allow = scanner.ALLOW_PRIVATE
+        orig_resp_timeout = scanner.MAX_RESPONSE_TIME
+        scanner.ALLOW_PRIVATE = True
+        scanner.MAX_RESPONSE_TIME = 0.6
+        proxy_srv = scanner.create_server(host="127.0.0.1", port=0)
+        proxy_port = proxy_srv.server_address[1]
+        threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{proxy_port}"}),
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(f"http://127.0.0.1:{tarpit_port}/endless-backup/", timeout=5)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.code, 504)
+            self.assertEqual(ctx.exception.headers.get("X-GateNx-Tarpit-Aborted"), "1")
+            body = ctx.exception.read().decode("utf-8", errors="replace")
+            self.assertIn("GATENX TARPIT GUARD", body)
+            self.assertLess(elapsed, 2.5, f"Slow-drip tarpit was not aborted promptly ({elapsed:.2f}s)")
+            ctx.exception.close()
+        finally:
+            stop_ev.set()
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            tarpit_srv.shutdown()
+            tarpit_srv.server_close()
+            scanner.ALLOW_PRIVATE = orig_allow
+            scanner.MAX_RESPONSE_TIME = orig_resp_timeout
+
 
 class TestLayer2ReDoSGatewayIntelAdapters(unittest.TestCase):
     def test_redos_patterns_complete_in_milliseconds(self):

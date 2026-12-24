@@ -24,6 +24,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,6 +78,7 @@ THRESHOLD_STRIP = float(os.environ.get("SCANNER_STRIP", str(_scanner_cfg.get("st
 THRESHOLD_LOG = float(os.environ.get("SCANNER_LOG", str(_scanner_cfg.get("log_threshold", 0.5))))
 MAX_SCAN_SIZE = int(os.environ.get("SCANNER_MAX_SCAN", "512000"))  # 500KB full-scan window
 MAX_BODY_READ = int(os.environ.get("SCANNER_MAX_BODY", "10485760"))  # 10MB hard read limit (DoS protection)
+MAX_RESPONSE_TIME = float(os.environ.get("SCANNER_RESPONSE_TIMEOUT", str(_scanner_cfg.get("response_timeout", 30.0))))
 FAIL_MODE = os.environ.get("SCANNER_FAIL_MODE", POLICY.get("fail_mode", "closed"))
 ALLOW_PRIVATE = os.environ.get("SCANNER_ALLOW_PRIVATE", "0").lower() in ("1", "true", "yes")
 INTEL_URL = os.environ.get("SCANNER_INTEL_URL", "").strip().rstrip("/")
@@ -86,7 +88,7 @@ _UNSET = object()
 
 
 def set_policy(policy: dict) -> None:
-    global POLICY, THRESHOLD_STRIP, THRESHOLD_LOG, FAIL_MODE
+    global POLICY, THRESHOLD_STRIP, THRESHOLD_LOG, FAIL_MODE, MAX_RESPONSE_TIME
     POLICY = policy
     scfg = policy.get("scanner", {})
     if "SCANNER_STRIP" not in os.environ:
@@ -95,6 +97,8 @@ def set_policy(policy: dict) -> None:
         THRESHOLD_LOG = float(scfg.get("log_threshold", 0.5))
     if "SCANNER_FAIL_MODE" not in os.environ:
         FAIL_MODE = policy.get("fail_mode", "closed")
+    if "SCANNER_RESPONSE_TIMEOUT" not in os.environ and scfg.get("response_timeout") is not None:
+        MAX_RESPONSE_TIME = float(scfg["response_timeout"])
 
 
 def is_bypassed_host(hostname: str) -> bool:
@@ -561,17 +565,29 @@ def get_leaf_cert(hostname: str) -> tuple[str, str]:
     return str(cert_file), str(key_file)
 
 
-def _decompress_body(raw_body: bytes, content_encoding: str, max_bytes: int = MAX_BODY_READ) -> tuple[bytes, bool]:
-    """Safely decompress gzip/deflate bodies with a size cap to prevent zip bombs.
-    Returns (decoded_bytes, decompressed_ok)."""
+def _decompress_body_checked(
+    raw_body: bytes,
+    content_encoding: str,
+    max_bytes: int = MAX_BODY_READ,
+) -> tuple[bytes, bool, bool]:
+    """Safely decompress gzip/deflate bodies with a size cap and HTTP bomb detection.
+
+    Returns (decoded_bytes, decompressed_ok, is_bomb).
+    """
     enc = (content_encoding or "").strip().lower()
     if not enc or enc == "identity":
-        return raw_body, True
+        return raw_body, True, False
     try:
         if "gzip" in enc:
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
             out = decompressor.decompress(raw_body, max_bytes)
-            return out, True
+            is_bomb = bool(
+                decompressor.unconsumed_tail
+                and len(out) >= max_bytes
+                and len(raw_body) > 0
+                and (len(out) / len(raw_body)) >= 5.0
+            )
+            return out, True, is_bomb
         if "deflate" in enc:
             try:
                 decompressor = zlib.decompressobj(zlib.MAX_WBITS)
@@ -579,10 +595,109 @@ def _decompress_body(raw_body: bytes, content_encoding: str, max_bytes: int = MA
             except zlib.error:
                 decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
                 out = decompressor.decompress(raw_body, max_bytes)
-            return out, True
+            is_bomb = bool(
+                decompressor.unconsumed_tail
+                and len(out) >= max_bytes
+                and len(raw_body) > 0
+                and (len(out) / len(raw_body)) >= 5.0
+            )
+            return out, True, is_bomb
     except Exception:
-        return raw_body, False
-    return raw_body, False
+        return raw_body, False, False
+    return raw_body, False, False
+
+
+def _decompress_body(raw_body: bytes, content_encoding: str, max_bytes: int = MAX_BODY_READ) -> tuple[bytes, bool]:
+    """Safely decompress gzip/deflate bodies with a size cap to prevent zip bombs.
+    Returns (decoded_bytes, decompressed_ok)."""
+    out, ok, _ = _decompress_body_checked(raw_body, content_encoding, max_bytes=max_bytes)
+    return out, ok
+
+
+class _TarpitTimeoutError(Exception):
+    """Raised when an upstream slow-drip / tarpit response exceeds the total response deadline."""
+
+    def __init__(self, message: str, *, bytes_read: int = 0, elapsed_s: float = 0.0):
+        super().__init__(message)
+        self.bytes_read = bytes_read
+        self.elapsed_s = elapsed_s
+
+
+def _set_response_socket_timeout(resp, timeout_s: float) -> None:
+    """Best-effort update of the underlying socket timeout on HTTPResponse or HTTPError."""
+    t = max(0.05, float(timeout_s))
+    cur = resp
+    for _ in range(5):
+        if cur is None:
+            break
+        for obj in (cur, getattr(cur, "raw", None)):
+            if obj is None:
+                continue
+            sock = getattr(obj, "_sock", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(t)
+                    return
+                except OSError:
+                    pass
+        cur = getattr(cur, "fp", None)
+
+
+def _read_response_bounded(
+    resp,
+    *,
+    max_bytes: int = MAX_BODY_READ,
+    max_seconds: float | None = None,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Read up to `max_bytes` from an HTTP response within a hard wall-clock deadline.
+
+    Uses `read1()` (single underlying recv per iteration) instead of buffered `read(65536)`
+    so slow-drip HTTP tarpits trickling a few bytes per second cannot stall inside C-level
+    `BufferedReader.read()` loops while resetting per-recv socket timeouts.
+    """
+    budget = MAX_RESPONSE_TIME if max_seconds is None else float(max_seconds)
+    t0 = time.monotonic()
+    deadline = t0 + max(0.1, budget)
+    buf = bytearray()
+
+    # Prefer read1() on HTTPResponse (or HTTPError.fp) so every single socket recv returns
+    # immediately to enforce the wall-clock deadline even against byte-by-byte slow drips.
+    reader = getattr(resp, "read1", None)
+    if not callable(reader):
+        inner_fp = getattr(resp, "fp", None)
+        inner_read1 = getattr(inner_fp, "read1", None) if inner_fp is not None else None
+        reader = inner_read1 if callable(inner_read1) else resp.read
+
+    while len(buf) < max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _TarpitTimeoutError(
+                f"Slow-drip response exceeded {budget:.1f}s deadline after {len(buf)} bytes",
+                bytes_read=len(buf),
+                elapsed_s=time.monotonic() - t0,
+            )
+        _set_response_socket_timeout(resp, min(15.0, remaining))
+        to_read = min(chunk_size, max_bytes - len(buf))
+        try:
+            chunk = reader(to_read)
+        except (TimeoutError, socket.timeout) as exc:
+            raise _TarpitTimeoutError(
+                f"Upstream response stalled past {budget:.1f}s deadline after {len(buf)} bytes",
+                bytes_read=len(buf),
+                elapsed_s=time.monotonic() - t0,
+            ) from exc
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if time.monotonic() > deadline and len(buf) < max_bytes:
+            raise _TarpitTimeoutError(
+                f"Slow-drip response exceeded {budget:.1f}s deadline after {len(buf)} bytes",
+                bytes_read=len(buf),
+                elapsed_s=time.monotonic() - t0,
+            )
+
+    return bytes(buf)
 
 
 def _has_binary_magic(body: bytes) -> bool:
@@ -1200,11 +1315,12 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     fwd_headers["Host"] = client_host
 
         req = urllib.request.Request(url, data=body, method=method, headers=fwd_headers)
+        sock_timeout = min(15.0, max(0.2, MAX_RESPONSE_TIME))
         try:
-            with _open_pinned_request(req, timeout=60, is_reverse=is_reverse) as up:
-                resp_body = up.read(MAX_BODY_READ)
+            with _open_pinned_request(req, timeout=sock_timeout, is_reverse=is_reverse) as up:
                 resp_headers: list[tuple[str, str]] = list(up.headers.items())
                 status = up.status
+                resp_body = _read_response_bounded(up, max_bytes=MAX_BODY_READ, max_seconds=MAX_RESPONSE_TIME)
         except _SSRFBlockedError:
             log({
                 "type": "ssrf_blocked",
@@ -1216,10 +1332,77 @@ class ScannerHandler(BaseHTTPRequestHandler):
             })
             self.send_error(403, "Forbidden")
             return
+        except _TarpitTimeoutError as te:
+            tarpit_rec = {
+                "type": "tarpit_timeout",
+                "url": log_url[:2048],
+                "method": method,
+                "client_ip": client_ip,
+                "bytes_read": te.bytes_read,
+                "elapsed_s": round(te.elapsed_s, 2),
+                "timeout_s": MAX_RESPONSE_TIME,
+                **corr,
+            }
+            if is_reverse:
+                tarpit_rec["proxy_mode"] = "reverse"
+            log(tarpit_rec)
+            tarpit_body = (
+                f"[GATENX TARPIT GUARD: slow-drip upstream response exceeded "
+                f"{MAX_RESPONSE_TIME:.1f}s deadline after {te.bytes_read} bytes and was aborted.]"
+            ).encode("utf-8")
+            try:
+                self.send_response(504)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("X-GateNx-Tarpit-Aborted", "1")
+                self.send_header("X-GateNx-Request-Id", request_id)
+                self.send_header("Content-Length", str(len(tarpit_body)))
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(tarpit_body)
+            except Exception:
+                pass
+            return
         except urllib.error.HTTPError as e:
-            resp_body = e.read(MAX_BODY_READ)
             resp_headers = list(e.headers.items())
             status = e.code
+            try:
+                resp_body = _read_response_bounded(e, max_bytes=MAX_BODY_READ, max_seconds=MAX_RESPONSE_TIME)
+            except _TarpitTimeoutError as te:
+                tarpit_rec = {
+                    "type": "tarpit_timeout",
+                    "url": log_url[:2048],
+                    "method": method,
+                    "status_code": status,
+                    "client_ip": client_ip,
+                    "bytes_read": te.bytes_read,
+                    "elapsed_s": round(te.elapsed_s, 2),
+                    "timeout_s": MAX_RESPONSE_TIME,
+                    **corr,
+                }
+                if is_reverse:
+                    tarpit_rec["proxy_mode"] = "reverse"
+                log(tarpit_rec)
+                tarpit_body = (
+                    f"[GATENX TARPIT GUARD: slow-drip HTTP {status} response exceeded "
+                    f"{MAX_RESPONSE_TIME:.1f}s deadline after {te.bytes_read} bytes and was aborted.]"
+                ).encode("utf-8")
+                try:
+                    self.send_response(504)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("X-GateNx-Tarpit-Aborted", "1")
+                    self.send_header("X-GateNx-Request-Id", request_id)
+                    self.send_header("Content-Length", str(len(tarpit_body)))
+                    self.end_headers()
+                    if method != "HEAD":
+                        self.wfile.write(tarpit_body)
+                except Exception:
+                    pass
+                return
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
         except Exception as e:
             self.send_error(502, "Bad Gateway")
             err_rec = {"type": "proxy_error", "url": log_url[:256], "error": str(e)[:100], **corr}
@@ -1241,8 +1424,12 @@ class ScannerHandler(BaseHTTPRequestHandler):
         # Decompress gzip/deflate before scanning so compressed payloads cannot bypass detection
         scan_bytes = resp_body
         decompressed_ok = True
+        http_decompression_bomb = False
+        orig_compressed_len = len(resp_body)
         if content_encoding:
-            scan_bytes, decompressed_ok = _decompress_body(resp_body, content_encoding, MAX_BODY_READ)
+            scan_bytes, decompressed_ok, http_decompression_bomb = _decompress_body_checked(
+                resp_body, content_encoding, MAX_BODY_READ
+            )
             if decompressed_ok:
                 resp_body = scan_bytes
                 resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
@@ -1253,11 +1440,50 @@ class ScannerHandler(BaseHTTPRequestHandler):
         if is_reverse:
             mode_meta["proxy_mode"] = "reverse"
 
-        # Fail closed BEFORE Stage 0 if origin forced an undecodable/unsupported Content-Encoding (e.g. br/zstd)
+        # Fail closed BEFORE Stage 0 if origin forced an undecodable/unsupported Content-Encoding
+        # (e.g. br/zstd) or an HTTP gzip/deflate decompression bomb expanding past MAX_BODY_READ.
         artifact_blocked = False
         strip_enabled = bool(POLICY.get("scanner", {}).get("strip_enabled", True))
         fail_closed = str(FAIL_MODE).lower() == "closed"
-        if not decompressed_ok:
+        if http_decompression_bomb:
+            forensics = _build_forensic_record(
+                url=log_url,
+                method=method,
+                client_ip=client_ip,
+                req_headers=self.headers,
+                status=status,
+                resp_headers=orig_resp_headers,
+                raw_bytes=orig_scan_bytes[:65536],
+                content_type=content_type,
+            )
+            log({
+                "type": "artifact_blocked",
+                "action": "block",
+                "vectors": ["memory_bomb"],
+                "findings": [{
+                    "vector": "memory_bomb",
+                    "class": "class2_implicit_exec",
+                    "severity": "critical",
+                    "location": "http_body",
+                    "detail": (
+                        f"HTTP {content_encoding[:30]} decompression bomb "
+                        f"({orig_compressed_len:,}B compressed -> >{len(scan_bytes):,}B uncompressed)"
+                    ),
+                }],
+                **mode_meta,
+                **forensics,
+            })
+            if strip_enabled:
+                artifact_blocked = True
+                resp_body = (
+                    f"[GATENX ARTIFACT SHIELD: HTTP {content_encoding[:30]} decompression bomb blocked "
+                    f"({orig_compressed_len:,}B compressed exceeded {MAX_BODY_READ:,}B cap).]"
+                ).encode("utf-8")
+                scan_bytes = resp_body
+                resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
+                resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
+                resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Blocked", "1")
+        elif not decompressed_ok:
             log({"type": "uninspectable_encoding", "url": log_url[:512], "encoding": content_encoding[:60], **mode_meta})
             if fail_closed and strip_enabled:
                 artifact_blocked = True

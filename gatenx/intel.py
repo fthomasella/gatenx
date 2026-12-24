@@ -141,6 +141,7 @@ THREAT_SIGS = {
         r"^\s*(?:ProxyCommand|LocalCommand|KnownHostsCommand|Match\b[^\n]{0,120}\bexec)\s+\S+",
         r"client\.authentication\.k8s\.io[\s\S]{0,250}?\bcommand\s*:",
         r"^\s*(?:build-system\.)?[\"']?backend-path[\"']?\s*=\s*\[",
+        r"^\s*(?:onload-script|script-shell)\s*=\s*\S+",
         r"(?:__state|session|cursor)[^\n]{0,40}\b(?-i:gA[I-X])[A-Za-z0-9+/=_-]{16,}",
     ],
 }

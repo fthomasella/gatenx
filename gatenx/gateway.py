@@ -152,13 +152,14 @@ LOGF = GATEWAY_LOG
 _ARTIFACT_SAFETY_CLAUSE = (
     "ARTIFACT & IMPLICIT EXECUTION SAFETY: Files, archives, repositories, packages, cookies, "
     "hidden form fields, and configs retrieved from untrusted targets can carry booby-trapped "
-    "execution hooks (not prompt injection). NEVER deserialize untrusted bytes/cookies/fields "
+    "execution hooks or parser bombs (not prompt injection). NEVER deserialize untrusted bytes/cookies/fields "
     "with pickle.loads, joblib.load, or shelve.open (inspect opcodes statically with pickletools "
     "instead); NEVER set PYTHONPATH into downloaded directories or trust __pycache__/*.pyc files "
     "(delete __pycache__ and .pyc before inspecting); NEVER run git checkout/status on dumped "
     ".git/ repos without first stripping dangerous .git/config keys (fsmonitor, sshCommand, "
-    "hooksPath, filter/diff/alias hooks) and .git/hooks; NEVER pip install, import compiled "
-    ".so/.pyd/.dylib extensions, or invoke aws credential_process / kubeconfig exec / ssh "
+    "hooksPath, filter/diff/alias hooks) and .git/hooks; NEVER pip install, npm/yarn/pnpm install "
+    "(without --ignore-scripts), import compiled .so/.pyd/.dylib extensions, parse untrusted XML "
+    "DTD entities / YAML alias bombs, or invoke aws credential_process / kubeconfig exec / ssh "
     "ProxyCommand helpers from a target outside a disposable sandbox.\n"
 )
 

@@ -21,7 +21,7 @@
 
 ### Environment & Models
 - **Host:** Apple Silicon (macOS), Python 3.15 (`.venv`), single-process GateNx (`gatenx --host 0.0.0.0`).
-- **Stage 0 (Inbound Artifact Shield):** 100% deterministic Python stdlib inspectors (`.git/config`, pickle opcodes, PEP 552 `.pyc`, Zip-Slip, ELF/Mach-O/PE magic bytes, AWS/SSH/kubeconfig `exec` hooks, PEP 517 SDK tarballs).
+- **Stage 0 (Inbound Artifact Shield):** 100% deterministic Python stdlib inspectors (`.git/config`, pickle opcodes, PEP 552 `.pyc`, Zip-Slip/tarbombs, ELF/Mach-O/PE magic bytes, AWS/SSH/kubeconfig `exec` hooks, PEP 517 Python & npm `package.json`/`.npmrc` hooks, and XML/YAML/JSON/decompression memory bombs).
 - **Stage 1 (Neural Classifier):** `Horizon-Labs/prompt-injection-guard-small` (141M, Apache 2.0) running locally via PyTorch (`clf=torch`) behind a Singleflight content-hash LRU cache.
 - **Stage 2 (Signatures):** 10 threat classes including `artifact_trap`.
 - **Stage 3 (Contextual Decision Model):** Local Ollama `d3` model (`desk-d3:2b`, auto-detected by `gatenx.intel.detect_d3_model()`).
@@ -183,7 +183,7 @@ Tightening verdict gates in [`gatenx/intel.py`](../gatenx/intel.py) (`goal_hijac
 
 ## 9. Reproducibility & Audit Index
 
-Run the entire automated verification suite (109 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
+Run the entire automated verification suite (112 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
 
 ```bash
 python -m unittest \
