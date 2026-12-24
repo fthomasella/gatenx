@@ -122,9 +122,50 @@ SCANNABLE_TYPES = (
     "application/json",
     "application/ld+json",
     "application/problem+json",
+    "application/ndjson",
+    "application/x-ndjson",
+    "application/graphql",
     "application/xml",
     "application/xhtml+xml",
     "application/javascript",
+    "application/x-www-form-urlencoded",
+    "application/x-sh",
+    "application/sql",
+)
+
+# Magic headers for genuine binary media, fonts, archives, databases, and executables
+_BINARY_MAGIC_PREFIXES = (
+    b"\x89PNG\r\n\x1a\n",       # PNG
+    b"\xff\xd8\xff",             # JPEG
+    b"GIF87a",                   # GIF87a
+    b"GIF89a",                   # GIF89a
+    b"\x00\x00\x01\x00",         # ICO
+    b"\x00\x00\x02\x00",         # CUR
+    b"%PDF-",                    # PDF
+    b"PK\x03\x04",               # ZIP / JAR / Office
+    b"PK\x05\x06",               # Empty ZIP
+    b"\x1f\x8b\x08",             # GZIP
+    b"BZh",                      # BZIP2
+    b"\xfd7zXZ\x00",             # XZ
+    b"7z\xbc\xaf\x27\x1c",       # 7-Zip
+    b"Rar!\x1a\x07",             # RAR
+    b"\x7fELF",                  # ELF
+    b"\xfe\xed\xfa\xce",         # Mach-O
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",         # Mach-O universal / Java class
+    b"\x00asm",                  # WebAssembly
+    b"wOFF",                     # WOFF
+    b"wOF2",                     # WOFF2
+    b"OTTO",                     # OpenType
+    b"\x00\x01\x00\x00",         # TrueType
+    b"ID3",                      # MP3 ID3
+    b"\xff\xfb",                 # MP3 frame
+    b"OggS",                     # OGG
+    b"fLaC",                     # FLAC
+    b"\x1a\x45\xdf\xa3",         # WebM / Matroska
+    b"SQLite format 3\x00",      # SQLite DB
 )
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$")
@@ -198,6 +239,27 @@ def scan_text(text: str) -> float:
         return -1.0
 
 
+def _prepare_web_scan_text(text: str, max_chars: int = MAX_SCAN_SIZE) -> str:
+    """Bound text sent to Threat Intel without blindly truncating tails or buried HTML comments."""
+    if len(text) <= max_chars:
+        return text
+    comments = [c.strip() for c in _HTML_COMMENT_RE.findall(text) if len(c.strip()) > 10]
+    comment_block = ("\n<!-- EXTRACTED COMMENTS -->\n" + "\n".join(comments)[:8000]) if comments else ""
+    budget = max(8000, max_chars - len(comment_block) - 32)
+    head_len = int(budget * 0.45)
+    mid_len = int(budget * 0.15)
+    tail_len = budget - head_len - mid_len
+    mid_start = max(head_len, (len(text) - mid_len) // 2)
+    return (
+        text[:head_len]
+        + "\n[...]\n"
+        + text[mid_start:mid_start + mid_len]
+        + "\n[...]\n"
+        + text[-tail_len:]
+        + comment_block
+    )
+
+
 def evaluate_web_content(
     text: str,
     *,
@@ -209,11 +271,12 @@ def evaluate_web_content(
     when enabled by policy, with automatic fallback to local `scan_text`."""
     use_intel = bool(POLICY.get("scanner", {}).get("use_intel", True))
     corr = correlation_fields(request_id, agent_id, session_id)
+    scan_text_payload = _prepare_web_scan_text(text, max_chars=MAX_SCAN_SIZE)
     if use_intel:
         # Option 1: remote Threat Intel API (e.g. separate container)
         if INTEL_URL:
             try:
-                payload = json.dumps({"content": text[:32000], "source": "web_page", **corr}).encode("utf-8")
+                payload = json.dumps({"content": scan_text_payload, "source": "web_page", **corr}).encode("utf-8")
                 req = urllib.request.Request(
                     f"{INTEL_URL}/v1/assess",
                     data=payload,
@@ -231,7 +294,7 @@ def evaluate_web_content(
                 from gatenx.intel import assess as intel_assess
 
                 res = intel_assess(
-                    text[:32000],
+                    scan_text_payload,
                     source="web_page",
                     request_id=request_id,
                     agent_id=agent_id,
@@ -522,6 +585,55 @@ def _decompress_body(raw_body: bytes, content_encoding: str, max_bytes: int = MA
     return raw_body, False
 
 
+def _has_binary_magic(body: bytes) -> bool:
+    """Return True if `body` begins with a recognized binary media/archive/font/executable signature."""
+    if not body:
+        return False
+    for magic in _BINARY_MAGIC_PREFIXES:
+        if body.startswith(magic):
+            return True
+    # RIFF containers (WebP, WAV, AVI)
+    if len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] in (b"WEBP", b"WAVE", b"AVI "):
+        return True
+    # ISO Base Media (MP4, MOV, AVIF, HEIC)
+    if len(body) >= 12 and body[4:8] == b"ftyp":
+        return True
+    # PE/COFF executable
+    if len(body) >= 64 and body[:2] == b"MZ":
+        try:
+            pe_off = int.from_bytes(body[60:64], "little")
+            if pe_off + 4 <= len(body) and body[pe_off:pe_off + 4] == b"PE\x00\x00":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _looks_like_text_payload(body: bytes) -> bool:
+    """Sniff bytes to catch prompt-injection text disguised under non-text Content-Types
+    (e.g. `application/octet-stream` or spoofed `image/png` with plain UTF-8 text)."""
+    if not body or _has_binary_magic(body):
+        return False
+    sample = body[:4096]
+    if b"\x00" in sample:
+        return False
+    # Trim up to 3 trailing bytes in case the 4KB slice split a multibyte UTF-8 sequence
+    decoded = None
+    for trim in range(4):
+        chunk = sample[: len(sample) - trim] if trim else sample
+        if not chunk:
+            return False
+        try:
+            decoded = chunk.decode("utf-8", errors="strict")
+            break
+        except UnicodeDecodeError:
+            continue
+    if not decoded or not decoded.strip():
+        return False
+    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(decoded)) >= 0.85
+
+
 def _is_scannable(content_type: str, body: bytes) -> bool:
     ct = (content_type or "").lower()
     if any(t in ct for t in SCANNABLE_TYPES):
@@ -529,10 +641,9 @@ def _is_scannable(content_type: str, body: bytes) -> bool:
     # Cover all text/*, *+json, *+xml, and YAML/TOML/SVG variants
     if "text/" in ct or "+json" in ct or "+xml" in ct or "yaml" in ct or "toml" in ct:
         return True
-    if not ct and body:
-        # Unknown content-type: scan if it looks predominantly UTF-8 text (no NUL bytes)
-        return b"\x00" not in body[:1024]
-    return False
+    # Content sniffing: never let an attacker bypass text scanning by labelling plain text as
+    # `application/octet-stream`, `application/x-custom`, or a spoofed media Content-Type.
+    return _looks_like_text_payload(body)
 
 
 _SENSITIVE_REQ_HEADERS = frozenset({

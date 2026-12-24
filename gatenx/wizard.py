@@ -1,4 +1,4 @@
-"""Interactive setup wizard (`gatenx --setup`), CA installer (`gatenx trust-ca`),
+"""Interactive setup wizard (`gatenx --setup`), CA trust manager (`gatenx trust-ca` / `untrust-ca`),
 and zero-config agent launcher (`gatenx run --claude | --codex | --opencode | --<cmd>`).
 
 Stdlib only — zero external dependencies.
@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import secrets
 import shutil
 import socket
 import ssl
@@ -29,7 +30,7 @@ from gatenx.config import (
     SCANNER_PORT,
     sanitize_id,
 )
-from gatenx.scanner import CA_BUNDLE, CA_CERT, build_ca_bundle, generate_ca
+from gatenx.scanner import CA_BUNDLE, CA_CERT, CA_KEY, CACHE_DIR, build_ca_bundle, generate_ca
 from gatenx.settings import (
     DEFAULT_PROVIDER_ROUTES,
     SETTINGS_PATH,
@@ -367,6 +368,9 @@ def run_wrapped_command(
         ensure_ca=use_scanner,
     )
     child_env = dict(os.environ)
+    # Never leak GateNx's own admin / gateway control credentials into protected child agents
+    for secret_var in ("GATENX_ADMIN_TOKEN", "GATENX_API_KEY"):
+        child_env.pop(secret_var, None)
     child_env.update(injected)
 
     layers: list[str] = []
@@ -473,16 +477,151 @@ def install_ca_trust(*, force_renew: bool = False, non_interactive: bool = False
         return False
 
 
+def _ca_sha1_fingerprint(ca_cert: Path) -> str | None:
+    """Return the 40-char uppercase SHA-1 fingerprint of `ca_cert`, or None if unavailable."""
+    if not ca_cert.exists():
+        return None
+    try:
+        out = subprocess.check_output(
+            ["openssl", "x509", "-in", str(ca_cert), "-noout", "-fingerprint", "-sha1"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if "=" in out:
+            fp = out.split("=", 1)[1].strip().replace(":", "").upper()
+            if len(fp) == 40 and all(c in "0123456789ABCDEF" for c in fp):
+                return fp
+    except Exception:
+        pass
+    return None
+
+
+def uninstall_ca_trust(*, non_interactive: bool = False, delete_files: bool = False) -> bool:
+    """Remove GateNx CA trust from the macOS/Linux OS trust store (and optionally delete local CA files)."""
+    sys_name = platform.system()
+    removed_os = False
+
+    if sys_name == "Darwin":
+        keychain = str(Path.home() / "Library/Keychains/login.keychain-db")
+        fp = _ca_sha1_fingerprint(CA_CERT)
+        if non_interactive:
+            _warn("Non-interactive mode skips macOS Keychain removal prompt.")
+            if CA_CERT.exists():
+                _info(f"Manual command: security remove-trusted-cert -d {CA_CERT}")
+            return False
+
+        # 1. Remove trust settings (user & admin domain attempts)
+        if CA_CERT.exists():
+            for args in (
+                ["security", "remove-trusted-cert", str(CA_CERT)],
+                ["security", "remove-trusted-cert", "-d", str(CA_CERT)],
+            ):
+                try:
+                    res = subprocess.run(args, capture_output=True, text=True, timeout=30)
+                    if res.returncode == 0:
+                        removed_os = True
+                except Exception:
+                    pass
+
+        # 2. Delete the CA certificate entry from the login keychain (prefer exact SHA-1 match)
+        del_cmd = (
+            ["security", "delete-certificate", "-Z", fp, keychain]
+            if fp
+            else ["security", "delete-certificate", "-c", "GateNx Security Scanner CA", keychain]
+        )
+        try:
+            res = subprocess.run(del_cmd, capture_output=True, text=True, timeout=30)
+            if res.returncode == 0:
+                removed_os = True
+        except Exception as e:
+            _warn(f"Could not delete certificate from macOS keychain: {e}")
+
+        if removed_os:
+            _ok("Removed GateNx CA trust from macOS login keychain.")
+        elif not _is_ca_trusted_in_os(CA_CERT):
+            _ok("GateNx CA is not installed in macOS Keychain trust store.")
+            removed_os = True
+        else:
+            _warn("GateNx CA still appears trusted in macOS Keychain.")
+            if CA_CERT.exists():
+                _info(f"Manual command: security remove-trusted-cert -d {CA_CERT}")
+    elif sys_name == "Linux":
+        candidates = [
+            (Path("/usr/local/share/ca-certificates/gatenx-ca.crt"), ["sudo", "update-ca-certificates", "--fresh"]),
+            (Path("/etc/pki/ca-trust/source/anchors/gatenx-ca.crt"), ["sudo", "update-ca-trust", "extract"]),
+        ]
+        found = [(p, cmd) for p, cmd in candidates if p.exists()]
+        if not found:
+            _ok("GateNx CA is not installed in Linux system trust store.")
+            removed_os = True
+        elif non_interactive:
+            _warn("Non-interactive mode skips sudo for Linux trust store removal.")
+            for p, cmd in found:
+                _info(f"Manual commands:\n    sudo rm -f {p}\n    {' '.join(cmd)}")
+            return False
+        else:
+            all_ok = True
+            for p, update_cmd in found:
+                try:
+                    r1 = subprocess.run(["sudo", "rm", "-f", str(p)], timeout=30)
+                    r2 = subprocess.run(update_cmd, timeout=30) if r1.returncode == 0 else r1
+                    if r1.returncode != 0 or r2.returncode != 0:
+                        all_ok = False
+                except Exception as e:
+                    _warn(f"Could not remove {p}: {e}")
+                    all_ok = False
+            removed_os = all_ok
+            if removed_os:
+                _ok("Removed GateNx CA from Linux system trust store.")
+    else:
+        _info("Remove 'GateNx Security Scanner CA' from your OS Trusted Root Certification Authorities store.")
+
+    if delete_files:
+        deleted = 0
+        for p in (CA_CERT, CA_KEY, CA_BUNDLE):
+            try:
+                if p.exists():
+                    p.unlink()
+                    deleted += 1
+            except OSError as e:
+                _warn(f"Could not remove {p}: {e}")
+        if CACHE_DIR.exists():
+            for leaf in CACHE_DIR.glob("*"):
+                try:
+                    leaf.unlink()
+                    deleted += 1
+                except OSError:
+                    pass
+        _ok(f"Deleted {deleted} local GateNx CA/leaf file(s) under {CA_CERT.parent}.")
+
+    return removed_os
+
+
 def cli_trust_ca(argv: list[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(
             "Usage: gatenx trust-ca [--renew]\n\n"
             "Generates (or upgrades) the RFC 5280 GateNx HTTPS Scanner CA + combined ca-bundle.pem\n"
-            "and installs trust into your macOS Keychain or Linux system trust store."
+            "and installs trust into your macOS Keychain or Linux system trust store.\n"
+            "To revoke OS trust later, run: gatenx untrust-ca"
         )
         return 0
     force = "--renew" in argv or "--force" in argv
     ok = install_ca_trust(force_renew=force)
+    return 0 if ok else 1
+
+
+def cli_untrust_ca(argv: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in argv):
+        print(
+            "Usage: gatenx untrust-ca [--delete-files]\n\n"
+            "Removes the GateNx HTTPS Scanner CA from your macOS Keychain or Linux system trust store.\n"
+            "Pass --delete-files to also delete ~/.content-scanner/ca.pem, ca.key, ca-bundle.pem, and cached leaf certs."
+        )
+        return 0
+    delete_files = "--delete-files" in argv or "--purge" in argv
+    ok = uninstall_ca_trust(delete_files=delete_files)
     return 0 if ok else 1
 
 
@@ -570,14 +709,18 @@ def _verify_dashboard(host: str = "127.0.0.1", port: int = DASHBOARD_PORT) -> tu
     return False, {}
 
 
-def _hot_reload_running_dashboard(cfg: dict) -> bool:
+def _hot_reload_running_dashboard(cfg: dict, admin_token: str | None = None) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    tok = (admin_token if admin_token is not None else os.environ.get("GATENX_ADMIN_TOKEN", "")).strip()
+    headers = {"Content-Type": "application/json", "X-GateNx-CSRF": "1"}
+    if tok:
+        headers["X-GateNx-Admin-Token"] = tok
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{DASHBOARD_PORT}/api/settings",
             data=json.dumps(cfg).encode("utf-8"),
             method="POST",
-            headers={"Content-Type": "application/json", "X-GateNx-CSRF": "1"},
+            headers=headers,
         )
         with opener.open(req, timeout=5) as r:
             return r.status == 200
@@ -640,6 +783,8 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
         if _port_open(DASHBOARD_PORT):
             if _hot_reload_running_dashboard(merged):
                 _ok("Hot-reloaded settings into running GateNx instance.")
+            else:
+                _info("Settings saved to disk; restart GateNx or save via the authenticated Dashboard URL to apply immediately.")
     else:
         _warn(f"Settings merge warnings: {', '.join(errs)}")
     print("")
@@ -650,16 +795,18 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
     _ok(f"CA cert:   {ca_cert} ({'newly generated' if regen else 'RFC 5280 verified'})")
     _ok(f"CA bundle: {ca_bundle} (system roots + GateNx CA)")
     if not is_docker:
-        if _prompt_yn("Install GateNx CA into your OS trust store now (needed for HTTPS scanning)?", default=True, non_interactive=non_interactive):
+        _info("`gatenx run` already injects ca-bundle.pem per process — OS-wide trust is optional (only needed for apps ignoring SSL_CERT_FILE).")
+        if _prompt_yn("Install GateNx CA into your OS trust store (optional)?", default=False, non_interactive=non_interactive):
             install_ca_trust(force_renew=False, non_interactive=non_interactive, quiet_paths=True)
         else:
-            _info("Skipped OS trust store install. You can run `gatenx trust-ca` anytime.")
+            _info("Skipped OS trust store install. Run `gatenx trust-ca` (or `gatenx untrust-ca` to remove) anytime.")
     else:
         _info("For Docker containers, mount ~/.content-scanner/ca-bundle.pem -> /etc/ssl/certs/gatenx-ca-bundle.pem.")
     print("")
 
     # ── Step 4: Ensure GateNx Stack is Running ───────────────────────
     print(_c("1", "Step 4/6 — GateNx Services Check"))
+    wizard_admin_token: str | None = None
     all_up = all(_port_open(p) for p in (GATEWAY_PORT, SCANNER_PORT, INTEL_PORT, DASHBOARD_PORT))
     if all_up:
         _ok(f"GateNx is running (Gateway :{GATEWAY_PORT}, Scanner :{SCANNER_PORT}, Intel :{INTEL_PORT}, Dashboard :{DASHBOARD_PORT})")
@@ -668,6 +815,9 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             log_file = LOG_DIR / "gatenx-wizard.log"
             bind_host = "0.0.0.0" if is_docker else "127.0.0.1"
+            wizard_admin_token = os.environ.get("GATENX_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(32)
+            daemon_env = dict(os.environ)
+            daemon_env["GATENX_ADMIN_TOKEN"] = wizard_admin_token
             o_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(log_file), o_flags, 0o600)
             with os.fdopen(fd, "ab") as lf:
@@ -676,6 +826,7 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
                     stdout=lf,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
+                    env=daemon_env,
                     start_new_session=True,
                 )
             _info(f"Started GateNx (PID {proc.pid}, log {log_file}); waiting for services...")
@@ -710,18 +861,21 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
     # ── Step 6: Validate Dashboard & Open in Browser ─────────────────
     print(_c("1", "Step 6/6 — Security Console Validation"))
     dash_url = f"http://127.0.0.1:{DASHBOARD_PORT}"
+    dash_admin_url = f"{dash_url}/?token={wizard_admin_token}" if wizard_admin_token else dash_url
     ok_dash, summary = _verify_dashboard("127.0.0.1", DASHBOARD_PORT)
     if ok_dash:
         _ok(f"Dashboard healthy at {dash_url}")
+        if wizard_admin_token:
+            _info(f"Admin URL (unlocks Settings writes): {dash_admin_url}")
         for layer in summary.get("layers", []):
             st = _c("92", "ACTIVE") if layer.get("active") else _c("91", "DOWN")
             print(f"      {layer.get('name', '?'):<20} [{st}] :{layer.get('port')} — {layer.get('detail', '')}")
         if open_browser and not non_interactive and _prompt_yn(f"Open Security Console ({dash_url}) in your browser?", default=True):
             try:
-                webbrowser.open(dash_url)
+                webbrowser.open(dash_admin_url)
                 _ok(f"Opened {dash_url}")
             except Exception:
-                _info(f"Open manually: {dash_url}")
+                _info(f"Open manually: {dash_admin_url}")
     else:
         _warn(f"Dashboard not reachable at {dash_url}")
     print("")

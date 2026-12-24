@@ -13,6 +13,17 @@ All notable changes to GateNx are documented in this file.
   - Expanded `prompt_injection` / `goal_hijacking` signatures in `gatenx.intel` to cover `disregard`, `forget`, approval/omission redirects, and hidden-instruction suppression.
 - Added deterministic regression tests in `tests/test_audit_regressions.py` and a 6-case `CAMOUFLAGED_INJECTIONS` suite in `tests/benchmark_injection.py` (**6/6 stripped**, **0% false strips** on pentest outputs).
 
+### Dashboard Auth, CA Trust Hygiene & Scanner Coverage Hardening
+- **Dashboard `POST /api/settings` Admin Authentication (`gatenx.dashboard`, `gatenx.__main__`, `gatenx.wizard`):**
+  - Added an in-memory per-startup admin token (`GATENX_ADMIN_TOKEN` or auto-generated `secrets.token_urlsafe(32)`, never written to disk and never embedded in `GET /` HTML) required via `X-GateNx-Admin-Token` / `Authorization: Bearer` on all state-changing `POST /api/settings` requests — preventing a protected local agent from calling `POST /api/settings` to disable its own gateway.
+  - Added `--lock-settings` / `GATENX_DASHBOARD_READONLY=1` for read-only Dashboard mode, plus automatic scrubbing of `GATENX_ADMIN_TOKEN` and `GATENX_API_KEY` from child agent environments inside `gatenx run`.
+- **Safe OS CA Trust Defaults & Revocation (`gatenx.wizard`, `gatenx.__main__`):**
+  - Changed `gatenx --setup` Step 3 OS-wide CA trust prompt default to **No (`y/N`)** since `gatenx run` already injects `ca-bundle.pem` per process without modifying the host trust store.
+  - Added `gatenx untrust-ca [--delete-files]` to cleanly revoke GateNx CA trust from the macOS Keychain (by SHA-1 fingerprint) or Linux system trust store and optionally remove local CA files.
+- **Scanner & Intel Coverage (`gatenx.scanner`, `gatenx.intel`):**
+  - Added binary-magic + UTF-8 content sniffing to `_is_scannable` so plain-text prompt injections served with `application/octet-stream` or spoofed media `Content-Type` headers are still scanned (while genuine binary PNG/JPEG/PDF/WOFF2/ZIP/ELF files skip text scanning).
+  - Removed the `text[:32000]` truncation in `evaluate_web_content` (now preserving up to `MAX_SCAN_SIZE` = 512 KB with head/middle/tail + extracted HTML comments), expanded `intel` signature scanning from 50 KB to 512 KB, added distributed interior + cue-directed neural windows + HTML comment windows on large bodies (`>32 KB`), and increased `d3` hotspot excerpts from 800 to 1,200 chars (up to ~1,800 chars for disjoint hotspots).
+
 ## [0.2.2] — 2026-12-15
 
 ### Web Settings, Quick Connect & Forensic Audit Console

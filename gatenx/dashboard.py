@@ -13,10 +13,12 @@ from __future__ import annotations
 
 from collections import deque
 import csv
+import hmac
 import io
 import ipaddress
 import json
 import os
+import secrets
 import signal
 import socket
 import threading
@@ -61,6 +63,31 @@ HOST = DASHBOARD_HOST
 PORT = DASHBOARD_PORT
 ALLOW_REMOTE = os.environ.get("DASHBOARD_ALLOW_REMOTE", "0").lower() in ("1", "true", "yes")
 TRUST_DOCKER_BRIDGE = os.environ.get("DASHBOARD_DOCKER_PORT_BIND", "0").lower() in ("1", "true", "yes")
+READ_ONLY = os.environ.get("GATENX_DASHBOARD_READONLY", "0").lower() in ("1", "true", "yes")
+# In-memory admin token required for state-changing POST /api/settings requests.
+# Never written to disk and never embedded in GET / HTML so a protected local agent
+# cannot curl /api/settings (or scrape GET /) to disable its own security gateway.
+ADMIN_TOKEN = os.environ.get("GATENX_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(32)
+
+
+def get_admin_token() -> str:
+    """Return the active in-memory Dashboard admin token."""
+    return ADMIN_TOKEN
+
+
+def check_admin_token(headers) -> bool:
+    """Constant-time verification of X-GateNx-Admin-Token or Authorization: Bearer <token>."""
+    expected = (ADMIN_TOKEN or "").strip()
+    if not expected:
+        return False
+    candidates: list[str] = []
+    hdr_tok = headers.get("X-GateNx-Admin-Token")
+    if hdr_tok:
+        candidates.append(str(hdr_tok).strip())
+    auth = (headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        candidates.append(auth[7:].strip())
+    return any(hmac.compare_digest(c, expected) for c in candidates if c)
 
 
 def is_allowed_dashboard_host(host_header: str) -> bool:
@@ -885,8 +912,10 @@ td:first-child{font-weight:600}
       </div>
     </div>
   </div>
-  <div class="controls" style="margin-top:1rem">
+  <div class="controls" style="margin-top:1rem;align-items:center">
+    <input id="s_admin_token" type="password" autocomplete="off" placeholder="Admin token (from GateNx startup terminal)" style="min-width:290px">
     <button id="saveSettingsBtn" class="primary" type="button">Save &amp; Hot-Reload</button>
+    <span id="adminAuthHint" class="hint" style="margin:0"></span>
     <span id="settingsPathHint" class="hint" style="margin:0"></span>
   </div>
 </div>
@@ -1153,10 +1182,53 @@ function populateSettings(resp){
  renderConnect();
 }
 
+function getAdminToken(){
+ const inp=document.getElementById('s_admin_token');
+ const fromInput=(inp&&inp.value||'').trim();
+ if(fromInput){
+   try{sessionStorage.setItem('gatenx_admin_token',fromInput);}catch(e){}
+   return fromInput;
+ }
+ try{return (sessionStorage.getItem('gatenx_admin_token')||'').trim();}catch(e){return '';}
+}
+function updateAdminAuthHint(){
+ const el=document.getElementById('adminAuthHint');
+ const saveBtn=document.getElementById('saveSettingsBtn');
+ const inp=document.getElementById('s_admin_token');
+ if(!el) return;
+ if(metaInfo.read_only){
+   el.textContent='Settings locked (read-only mode).';
+   if(saveBtn) saveBtn.disabled=true;
+   if(inp) inp.disabled=true;
+   return;
+ }
+ if(saveBtn) saveBtn.disabled=false;
+ if(inp) inp.disabled=false;
+ const tok=getAdminToken();
+ if(tok){
+   if(inp && !inp.value) inp.value=tok;
+   el.textContent='Admin session unlocked.';
+ }else{
+   el.textContent='Paste admin token (or open /?token=... from GateNx terminal) to save.';
+ }
+}
+(function captureUrlToken(){
+ try{
+   const u=new URL(window.location.href);
+   const t=(u.searchParams.get('token')||'').trim();
+   if(t){
+     sessionStorage.setItem('gatenx_admin_token',t);
+     u.searchParams.delete('token');
+     window.history.replaceState({},'',u.pathname+(u.search||'')+(u.hash||''));
+   }
+ }catch(e){}
+})();
+
 async function loadSettings(){
  try{
    const resp=await(await fetch('/api/settings')).json();
    populateSettings(resp);
+   updateAdminAuthHint();
  }catch(e){
    document.getElementById('settingsStatus').innerHTML=`<div class="warn">Failed to load settings: ${esc(e)}</div>`;
  }
@@ -1204,9 +1276,12 @@ async function saveSettings(){
    }
  };
  try{
+   const adminTok=getAdminToken();
+   const hdrs={'Content-Type':'application/json','X-GateNx-CSRF':'1'};
+   if(adminTok) hdrs['X-GateNx-Admin-Token']=adminTok;
    const res=await fetch('/api/settings',{
      method:'POST',
-     headers:{'Content-Type':'application/json','X-GateNx-CSRF':'1'},
+     headers:hdrs,
      body:JSON.stringify(payload),
    });
    const data=await res.json();
@@ -1215,6 +1290,7 @@ async function saveSettings(){
      return;
    }
    populateSettings(data);
+   updateAdminAuthHint();
    stEl.innerHTML='<div class="okbanner">Settings saved and hot-reloaded across Gateway, Threat Intel, and Content Scanner.</div>';
    tick(true);
  }catch(e){
@@ -1348,12 +1424,12 @@ mkdir -p ~/.content-scanner
 curl -fsSL http://${h}:${db}/api/ca.pem -o ~/.content-scanner/ca.pem
 curl -fsSL http://${h}:${db}/api/ca-bundle.pem -o ~/.content-scanner/ca-bundle.pem
 
-# 2a. Trust system-wide on macOS (login keychain — one time):
-security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/.content-scanner/ca.pem
+# 2a. Optional OS-wide trust on macOS (only needed for apps ignoring SSL_CERT_FILE):
+gatenx trust-ca            # revoke anytime with: gatenx untrust-ca
 
-# 2b. Trust system-wide on Linux (Ubuntu / Debian / Docker — one time):
+# 2b. Optional OS-wide trust on Linux (Ubuntu / Debian / Docker):
 sudo cp ~/.content-scanner/ca.pem /usr/local/share/ca-certificates/gatenx-ca.crt
-sudo update-ca-certificates
+sudo update-ca-certificates  # revoke anytime with: gatenx untrust-ca
 
 # 3. Export runtime CA vars (ca-bundle.pem includes system CAs + GateNx CA so public NO_PROXY sites keep working):
 export SSL_CERT_FILE="$HOME/.content-scanner/ca-bundle.pem"
@@ -1513,6 +1589,8 @@ def _settings_meta() -> dict:
         "settings_path": str(SETTINGS_PATH),
         "ollama_d3_models": ollama_d3,
         "detected_d3_model": detected_d3,
+        "auth_required": True,
+        "read_only": bool(READ_ONLY),
     }
 
 
@@ -1668,9 +1746,22 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/api/settings"):
             self._send_json(404, {"ok": False, "error": "Not Found"})
             return
+        if READ_ONLY:
+            self._send_json(403, {"ok": False, "error": "Dashboard settings are locked (read-only mode)"})
+            return
         # Basic CSRF defense: require custom header (cannot be forged by cross-origin HTML forms)
         if self.headers.get("X-GateNx-CSRF") != "1":
             self._send_json(403, {"ok": False, "error": "Missing X-GateNx-CSRF header"})
+            return
+        # Real admin authentication: prevents local protected agents from disabling GateNx via curl
+        if not check_admin_token(self.headers):
+            self._send_json(
+                401,
+                {
+                    "ok": False,
+                    "error": "Unauthorized: missing or invalid X-GateNx-Admin-Token (see GateNx startup terminal)",
+                },
+            )
             return
         n, cl_err = parse_content_length(self.headers.get("Content-Length"), min(MAX_REQUEST_BODY, 256_000))
         if cl_err:
@@ -1720,6 +1811,10 @@ def main():
     signal.signal(signal.SIGINT, _shutdown)
 
     print(f"GateNx dashboard: http://{HOST}:{PORT}")
+    if READ_ONLY:
+        print("  Settings API: LOCKED (read-only mode)")
+    else:
+        print(f"  Admin URL:    http://{HOST}:{PORT}/?token={ADMIN_TOKEN}")
     try:
         server.serve_forever()
     finally:

@@ -103,11 +103,22 @@ class TestSettingsAndForensicExport(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                # GET /api/settings (zero secrets)
+                admin_tok = dashboard.get_admin_token()
+                self.assertGreaterEqual(len(admin_tok), 32)
+
+                # GET / HTML must NEVER leak the in-memory admin token
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    html = r.read().decode("utf-8", errors="replace")
+                self.assertNotIn(admin_tok, html)
+
+                # GET /api/settings (zero secrets, must NOT leak admin token)
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/settings", timeout=5) as r:
-                    data = json.loads(r.read().decode("utf-8"))
+                    raw_settings = r.read().decode("utf-8")
+                    data = json.loads(raw_settings)
                 self.assertTrue(data["ok"])
                 self.assertNotIn("openrouter", data["settings"])
+                self.assertTrue(data["meta"]["auth_required"])
+                self.assertNotIn(admin_tok, raw_settings)
 
                 # POST /api/settings without CSRF -> 403
                 req_no_csrf = urllib.request.Request(
@@ -121,19 +132,51 @@ class TestSettingsAndForensicExport(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 403)
                 ctx.exception.close()
 
+                # POST /api/settings with CSRF ONLY (missing admin token — local agent attack!) -> 401
+                req_no_tok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    data=json.dumps({"mode": "monitor"}).encode(),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-GateNx-CSRF": "1"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_tok:
+                    urllib.request.urlopen(req_no_tok, timeout=5)
+                self.assertEqual(ctx_tok.exception.code, 401)
+                ctx_tok.exception.close()
+
+                # POST /api/settings with wrong admin token -> 401
+                req_bad_tok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    data=json.dumps({"mode": "monitor"}).encode(),
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-GateNx-CSRF": "1",
+                        "X-GateNx-Admin-Token": "wrong-token",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(req_bad_tok, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 401)
+                ctx_bad.exception.close()
+
                 # POST /api/import must NOT exist (404)
                 req_imp = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/import",
                     data=b"{}",
                     method="POST",
-                    headers={"Content-Type": "application/json", "X-GateNx-CSRF": "1"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-GateNx-CSRF": "1",
+                        "X-GateNx-Admin-Token": admin_tok,
+                    },
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
                     urllib.request.urlopen(req_imp, timeout=5)
                 self.assertEqual(ctx2.exception.code, 404)
                 ctx2.exception.close()
 
-                # POST /api/settings with CSRF -> 200 + hot-reload
+                # POST /api/settings with CSRF + valid admin token -> 200 + hot-reload
                 req_ok = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/settings",
                     data=json.dumps({
@@ -141,13 +184,38 @@ class TestSettingsAndForensicExport(unittest.TestCase):
                         "scanner": {"allow_private": True},
                     }).encode(),
                     method="POST",
-                    headers={"Content-Type": "application/json", "X-GateNx-CSRF": "1"},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-GateNx-CSRF": "1",
+                        "X-GateNx-Admin-Token": admin_tok,
+                    },
                 )
                 with urllib.request.urlopen(req_ok, timeout=5) as r:
                     res = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["settings"]["mode"], "strict")
                 self.assertTrue(scanner.ALLOW_PRIVATE)
+
+                # Read-only lock rejects writes even with valid admin token -> 403
+                orig_ro = dashboard.READ_ONLY
+                try:
+                    dashboard.READ_ONLY = True
+                    req_ro = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/settings",
+                        data=json.dumps({"mode": "monitor"}).encode(),
+                        method="POST",
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-GateNx-CSRF": "1",
+                            "X-GateNx-Admin-Token": admin_tok,
+                        },
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ro:
+                        urllib.request.urlopen(req_ro, timeout=5)
+                    self.assertEqual(ctx_ro.exception.code, 403)
+                    ctx_ro.exception.close()
+                finally:
+                    dashboard.READ_ONLY = orig_ro
 
                 # GET /api/export JSON & CSV
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export?format=json", timeout=5) as r:

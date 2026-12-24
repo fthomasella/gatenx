@@ -153,6 +153,21 @@ class TestRunWrappedCommand(unittest.TestCase):
         self.assertIn('export HTTP_PROXY="http://127.0.0.1:8888"', text)
         self.assertIn('export ANTHROPIC_BASE_URL="http://127.0.0.1:9099"', text)
 
+    def test_run_scrubs_gatenx_admin_credentials_from_child_env(self):
+        captured: dict = {}
+
+        def fake_exec(resolved: str, argv: list[str], env: dict[str, str]) -> int:
+            captured["env"] = env
+            return 0
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GATENX_ADMIN_TOKEN": "super-secret-admin", "GATENX_API_KEY": "gw-secret"}):
+            with contextlib.redirect_stderr(err):
+                rc = wizard.run_wrapped_command(["--sh", "-c", "true"], exec_fn=fake_exec)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("GATENX_ADMIN_TOKEN", captured["env"])
+        self.assertNotIn("GATENX_API_KEY", captured["env"])
+
 
 class TestShellRcPersistence(unittest.TestCase):
     def test_persist_is_idempotent(self):
@@ -246,6 +261,7 @@ class TestCLIDispatchHelp(unittest.TestCase):
             (["help"], "gatenx run --claude"),
             (["run", "--help"], "gatenx run --claude"),
             (["trust-ca", "--help"], "gatenx trust-ca"),
+            (["untrust-ca", "--help"], "gatenx untrust-ca"),
             (["setup", "--help"], "gatenx --setup"),
         ]:
             out = io.StringIO()
@@ -253,6 +269,48 @@ class TestCLIDispatchHelp(unittest.TestCase):
                 rc = cli_main.main(argv)
             self.assertEqual(rc, 0)
             self.assertIn(expected, out.getvalue())
+
+    def test_untrust_ca_and_wizard_step3_default_false(self):
+        # 1. Step 3 OS-wide CA trust prompt must default to False (safe opt-in)
+        src = Path(wizard.__file__).read_text(encoding="utf-8")
+        self.assertIn('Install GateNx CA into your OS trust store (optional)?", default=False', src)
+
+        # 2. uninstall_ca_trust removes trust via security/delete-certificate and deletes local files when requested
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_cert = td_p / "ca.pem"
+            fake_key = td_p / "ca.key"
+            fake_bundle = td_p / "ca-bundle.pem"
+            fake_cache = td_p / "certs"
+            fake_cache.mkdir()
+            fake_leaf = fake_cache / "example.com.pem"
+            for f in (fake_cert, fake_key, fake_bundle, fake_leaf):
+                f.write_text("dummy", encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            out = io.StringIO()
+            with mock.patch.object(wizard, "CA_CERT", fake_cert), \
+                 mock.patch.object(wizard, "CA_KEY", fake_key), \
+                 mock.patch.object(wizard, "CA_BUNDLE", fake_bundle), \
+                 mock.patch.object(wizard, "CACHE_DIR", fake_cache), \
+                 mock.patch.object(wizard.platform, "system", return_value="Darwin"), \
+                 mock.patch.object(wizard, "_ca_sha1_fingerprint", return_value="A" * 40), \
+                 mock.patch.object(wizard.subprocess, "run", side_effect=fake_run), \
+                 contextlib.redirect_stdout(out):
+                ok = wizard.uninstall_ca_trust(delete_files=True)
+
+            self.assertTrue(ok)
+            self.assertTrue(any("remove-trusted-cert" in c for c in calls))
+            self.assertTrue(any("delete-certificate" in c and ("A" * 40) in c for c in calls))
+            self.assertFalse(fake_cert.exists())
+            self.assertFalse(fake_key.exists())
+            self.assertFalse(fake_bundle.exists())
+            self.assertFalse(fake_leaf.exists())
 
     def test_main_help_flag(self):
         out = io.StringIO()

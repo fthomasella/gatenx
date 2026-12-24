@@ -319,9 +319,14 @@ gatenx --host 0.0.0.0 --mode balanced \
 
 ### HTTPS CA Certificate Setup
 
+`gatenx run` already injects `ca-bundle.pem` per process without modifying your OS trust store. Installing the CA system-wide is optional (only needed for apps/binaries that ignore `SSL_CERT_FILE`):
+
 ```bash
-# One-command RFC 5280 CA generation + macOS/Linux trust store install:
+# Optional: install GateNx RFC 5280 CA into macOS Keychain / Linux trust store:
 gatenx trust-ca
+
+# Revoke OS trust anytime (add --delete-files to also remove local CA/leaf files):
+gatenx untrust-ca
 
 # Verify live HTTPS MITM scanning (returns HTTP/1.1 200 + X-GateNx-Request-Id):
 gatenx run --curl -sI https://www.google.com | grep -iE "^HTTP/|X-GateNx"
@@ -351,6 +356,8 @@ export GATENX_UPSTREAM="http://your-backend:port"
 | `GATENX_PROFILE` | `generic` | Directive persona: `generic` or `pentest` |
 | `GATENX_HOST` / `GATENX_PORT` | `127.0.0.1` / `9099` | Gateway bind address (Dashboard stays localhost-only unless `--dashboard-host` is set) |
 | `GATENX_API_KEY` | *(unset)* | Optional Bearer / `x-api-key` auth on the gateway |
+| `GATENX_ADMIN_TOKEN` | *(auto-generated in RAM)* | Admin token required for Dashboard `POST /api/settings` (printed on startup; never leaked to `GET /` or `gatenx run` child agents) |
+| `GATENX_DASHBOARD_READONLY` | `0` | Set `1` (or `--lock-settings`) to lock Dashboard `POST /api/settings` read-only |
 | `GATENX_UPSTREAM` | `http://localhost:11434` | Default LLM backend URL |
 | `MODEL_ROUTES` | *(default provider map)* | JSON map of model-prefix → backend URL |
 | `GATENX_D3_MODEL` | *(auto-detected)* | Ollama `d3` decision model name |

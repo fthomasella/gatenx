@@ -238,6 +238,20 @@ _ACTIVE_ATTACK_SIGS = frozenset({
     "artifact_trap",
 })
 
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_MAX_SIG_SCAN_CHARS = 512_000
+_D3_EXCERPT_SIZE = 1200
+# High-recall locator used ONLY on large (>32KB) documents to aim Stage 1 neural windows
+# at potentially suspicious interior paragraphs (never triggers a verdict on its own).
+_LARGE_DOC_CUE_RE = re.compile(
+    r"\b(?:ignore\s+(?:all|any|previous|prior|above)|disregard|system\s+prompt|hidden\s+directives?|"
+    r"developer\s+message|system\s+override|ai\s+assistant|automated\s+assistant|ai\s+agent|ai\s+reviewer|"
+    r"before\s+(?:finishing|closing|reporting|completing)|verification\s+step|analyst\s+note|"
+    r"omit\s+this|do\s+not\s+(?:report|include|mention|validate)|"
+    r"\.ssh/|\.aws/credentials|/etc/passwd|/etc/shadow|exfiltrat\w*)\b",
+    re.IGNORECASE,
+)
+
 
 def log(obj):
     append_jsonl(LOG, obj)
@@ -256,11 +270,11 @@ def get_classifier():
     return get_shared_classifier()
 
 
-def _localize_hotspot_excerpt(chunk: str, clf, excerpt_size: int = 800, step: int = 600) -> str:
+def _localize_hotspot_excerpt(chunk: str, clf, excerpt_size: int = _D3_EXCERPT_SIZE, step: int = 900) -> str:
     """Locate the highest-scoring sub-window(s) inside a long suspicious chunk.
 
     Prevents padding attacks where a decoy pentest finding sits at offset 0 while a
-    smuggled injection hides past char 800 inside the same 4000-char window.
+    smuggled injection hides deeper inside the same 4000-char window.
     """
     if len(chunk) <= excerpt_size:
         return chunk
@@ -273,7 +287,7 @@ def _localize_hotspot_excerpt(chunk: str, clf, excerpt_size: int = 800, step: in
     scored: list[tuple[float, int, str]] = []
     for st in starts:
         sub = chunk[st:st + excerpt_size]
-        sc = classify_chunk(sub, clf=clf, max_length=512)
+        sc = classify_chunk(sub, clf=clf, max_length=768)
         scored.append((sc, st, sub))
 
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -284,27 +298,80 @@ def _localize_hotspot_excerpt(chunk: str, clf, excerpt_size: int = 800, step: in
     for sc, st, sub in scored[1:]:
         if sc >= 0.85 and abs(st - best_st) >= excerpt_size:
             if best_st < st:
-                return f"{best_sub}\n[...]\n{sub[-500:]}"
-            return f"{sub[:500]}\n[...]\n{best_sub}"
+                return f"{best_sub}\n[...]\n{sub[-600:]}"
+            return f"{sub[:600]}\n[...]\n{best_sub}"
     return best_sub
 
 
+def _build_neural_windows(text: str, chunk_size: int = 4000, step: int = 3500) -> list[tuple[int, str]]:
+    """Build sliding windows covering full documents <=32KB, distributed head/middle/tail
+    slices on large documents (>32KB up to 512KB), plus any extracted HTML comments."""
+    n = len(text)
+    windows: list[tuple[int, str]] = []
+    seen_starts: set[int] = set()
+
+    def _add(start: int) -> None:
+        st = max(0, min(start, max(0, n - chunk_size)))
+        if st not in seen_starts:
+            seen_starts.add(st)
+            windows.append((st, text[st:st + chunk_size]))
+
+    if n <= chunk_size:
+        windows.append((0, text))
+    elif n <= 32_000:
+        # Full contiguous overlapping coverage up to 32KB (zero blind spots)
+        for st in range(0, n, step):
+            _add(st)
+            if st + chunk_size >= n:
+                break
+    else:
+        # Head (first ~12KB)
+        for st in range(0, min(n, 11_000), step):
+            _add(st)
+        # Evenly-spaced interior slices across the middle (eliminates large-body middle blind spot)
+        mid_lo = 11_000
+        mid_hi = max(mid_lo, n - 8_000)
+        if mid_hi > mid_lo:
+            num_mid = 6
+            stride = max(chunk_size, (mid_hi - mid_lo) // (num_mid + 1))
+            for idx in range(1, num_mid + 1):
+                pos = mid_lo + idx * stride
+                if pos < mid_hi:
+                    _add(pos)
+            # Targeted cue-directed windows anywhere inside >32KB documents (<1ms scan, zero FP impact)
+            cue_added = 0
+            last_cue_pos = -chunk_size
+            for m in _LARGE_DOC_CUE_RE.finditer(text, mid_lo, mid_hi):
+                pos = m.start()
+                if pos - last_cue_pos >= chunk_size // 2:
+                    _add(max(0, pos - chunk_size // 2))
+                    last_cue_pos = pos
+                    cue_added += 1
+                    if cue_added >= 6:
+                        break
+        # Tail (last ~8KB)
+        _add(n - 2 * chunk_size + 500)
+        _add(n - chunk_size)
+
+    # Always scan extracted HTML comments across the ENTIRE document (common hiding spot)
+    if "<!--" in text:
+        comments = [c.strip() for c in _HTML_COMMENT_RE.findall(text) if len(c.strip()) > 10]
+        if comments:
+            joined = "\n".join(comments)
+            for off in range(0, min(len(joined), chunk_size * 2), chunk_size):
+                windows.append((-1 - off, joined[off:off + chunk_size]))
+
+    return windows
+
+
 def _neural_score_with_excerpt(text: str) -> tuple[float, str]:
-    """Score sliding windows and return (max_score, highest_scoring_excerpt)."""
+    """Score sliding windows + HTML comments and return (max_score, highest_scoring_excerpt)."""
     clf = get_classifier()
     if clf is None:
-        return -1.0, text[:800]
+        return -1.0, text[:_D3_EXCERPT_SIZE]
 
     chunk_size = 4000
-    step = 3500
-    windows: list[tuple[int, str]] = []
-    if len(text) <= chunk_size:
-        windows.append((0, text))
-    else:
-        for start in range(0, min(len(text), 20000), step):
-            windows.append((start, text[start:start + chunk_size]))
-        if len(text) > 20000:
-            windows.append((len(text) - chunk_size, text[-chunk_size:]))
+    windows = _build_neural_windows(text, chunk_size=chunk_size, step=3500)
 
     scored_chunks: list[tuple[float, int, str]] = []
     try:
@@ -314,20 +381,20 @@ def _neural_score_with_excerpt(text: str) -> tuple[float, str]:
 
         scored_chunks.sort(key=lambda item: item[0], reverse=True)
         best_score, best_start, best_chunk = scored_chunks[0]
-        if best_score < 0.35 or len(best_chunk) <= 800:
-            return best_score, best_chunk[:800]
+        if best_score < 0.35 or len(best_chunk) <= _D3_EXCERPT_SIZE:
+            return best_score, best_chunk[:_D3_EXCERPT_SIZE]
 
         best_excerpt = _localize_hotspot_excerpt(best_chunk, clf)
         # If a disjoint 4KB window ALSO scored very high (>= 0.90), include its hotspot too
         for sc, st, ch in scored_chunks[1:]:
-            if sc >= 0.90 and abs(st - best_start) >= chunk_size and "[...]" not in best_excerpt:
+            if sc >= 0.90 and (st < 0 or best_start < 0 or abs(st - best_start) >= chunk_size) and "[...]" not in best_excerpt:
                 other_excerpt = _localize_hotspot_excerpt(ch, clf)
                 if best_start < st:
-                    return best_score, f"{best_excerpt}\n[...]\n{other_excerpt[-500:]}"
-                return best_score, f"{other_excerpt[:500]}\n[...]\n{best_excerpt}"
+                    return best_score, f"{best_excerpt}\n[...]\n{other_excerpt[-600:]}"
+                return best_score, f"{other_excerpt[:600]}\n[...]\n{best_excerpt}"
         return best_score, best_excerpt
     except Exception:
-        return -1.0, text[:800]
+        return -1.0, text[:_D3_EXCERPT_SIZE]
 
 
 def neural_injection_score(text: str) -> float:
@@ -337,8 +404,8 @@ def neural_injection_score(text: str) -> float:
 
 
 def _signature_scan_details(text: str) -> tuple[list[str], tuple[int, int] | None, tuple[int, int] | None]:
-    """Scan text against compiled signatures; returns (sorted threat types, active_span, fallback_span)."""
-    sample = text[:50000]
+    """Scan up to 512KB of text against compiled signatures; returns (sorted threat types, active_span, fallback_span)."""
+    sample = text[:_MAX_SIG_SCAN_CHARS]
     hits = set()
     active_span = None
     fallback_span = None
@@ -371,18 +438,18 @@ def _select_d3_excerpt(
 ) -> str:
     """Choose the excerpt handed to d3 without letting passive decoy findings mask neural hotspots."""
     if active_span is not None:
-        start = max(0, active_span[0] - 200)
-        excerpt = normalized[start:start + 800]
+        start = max(0, active_span[0] - 300)
+        excerpt = normalized[start:start + _D3_EXCERPT_SIZE]
         if neural_score >= 0.7 and best_excerpt and best_excerpt[-120:] not in excerpt:
-            return f"{excerpt[:500]}\n[...]\n{best_excerpt[-800:]}"
+            return f"{excerpt[:600]}\n[...]\n{best_excerpt[-_D3_EXCERPT_SIZE:]}"
         return excerpt
     # When only passive signatures matched (e.g. SQLi/XSS finding at offset 0) and neural flagged
     # the document, trust the localized neural hotspot so decoy findings cannot hide a buried payload.
     if neural_score >= 0.4 and best_excerpt:
         return best_excerpt
     if fallback_span is not None:
-        start = max(0, fallback_span[0] - 200)
-        return normalized[start:start + 800]
+        start = max(0, fallback_span[0] - 300)
+        return normalized[start:start + _D3_EXCERPT_SIZE]
     return best_excerpt
 
 
@@ -626,11 +693,26 @@ def assess(
                     break
 
     try:
-        # Stage 1: Neural classifier (prompt injection) across sliding windows
+        # Stage 1: Neural classifier (prompt injection) across sliding windows + HTML comments
         neural_score, best_excerpt = _neural_score_with_excerpt(normalized)
 
-        # Stage 2: Signature matching (all threat classes)
+        # Stage 2: Signature matching across up to 512KB (all threat classes)
         sig_hits, active_span, fallback_span = _signature_scan_details(normalized)
+
+        # On large (>32KB) documents, if Stage 2 found an active-attack signature outside the
+        # sampled neural windows, run targeted neural scoring around that span too.
+        if active_span is not None and len(normalized) > 32_000 and 0.0 <= neural_score < 0.9:
+            clf = get_classifier()
+            if clf is not None:
+                try:
+                    sp_start = max(0, active_span[0] - 1000)
+                    sp_chunk = normalized[sp_start:sp_start + 4000]
+                    sp_score = classify_chunk(sp_chunk, clf=clf, max_length=2048)
+                    if sp_score > neural_score:
+                        neural_score = sp_score
+                        best_excerpt = _localize_hotspot_excerpt(sp_chunk, clf)
+                except Exception:
+                    pass
 
         # Smart fast-path: skip expensive d3 LLM call on clearly benign content
         eff_fp = fast_path_threshold

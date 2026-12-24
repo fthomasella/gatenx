@@ -13,6 +13,7 @@ Usage:
     gatenx run --opencode [args...]           # launch OpenCode protected
     gatenx run --<cmd> [args...]              # launch ANY CLI tool protected
     gatenx trust-ca                           # install RFC 5280 HTTPS CA trust
+    gatenx untrust-ca                         # remove GateNx CA from OS trust store
     gatenx --status                           # terminal operator monitor
     gatenx --help                             # full CLI reference
 """
@@ -53,6 +54,7 @@ def start_stack(
     reverse_upstream: str | None = None,
     reverse_host: str | None = None,
     reverse_port: int | None = None,
+    lock_settings: bool = False,
 ) -> tuple[dict, list[tuple[str, object, threading.Thread]]]:
     """Apply policy (plus persisted settings.json when present) and start GateNx servers.
 
@@ -133,6 +135,8 @@ def start_stack(
     if with_dashboard:
         from gatenx import dashboard
 
+        if lock_settings:
+            dashboard.READ_ONLY = True
         srv = dashboard.create_server(
             host=dashboard_host,
             port=dashboard_port if dashboard_port is not None else DASHBOARD_PORT,
@@ -163,6 +167,7 @@ COMMANDS:
   gatenx run --<cmd> [args...]          Launch ANY agent/CLI tool (e.g. --kimi, --python3, --curl, --zsh)
   gatenx run --print-env                Print ready-to-paste shell export vars
   gatenx trust-ca [--renew]             Generate/trust RFC 5280 HTTPS CA + combined ca-bundle.pem
+  gatenx untrust-ca [--delete-files]    Revoke GateNx HTTPS CA from OS trust store (optionally delete local CA files)
   gatenx --status                       Open live terminal status monitor
 
 EXAMPLES:
@@ -199,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reverse-host", help="Bind host for the inline Reverse Shield proxy (default: --host or 127.0.0.1)")
     p.add_argument("--no-intel", action="store_true", help="Do not expose the standalone Threat Intel API (:9097)")
     p.add_argument("--no-dashboard", action="store_true", help="Do not start the Web Dashboard (:9098)")
+    p.add_argument("--lock-settings", action="store_true", help="Lock Dashboard POST /api/settings (read-only UI)")
     p.add_argument("--status", action="store_true", help="Run the terminal status monitor instead of servers")
     p.add_argument("--once", action="store_true", help="Print a single snapshot and exit (used with --status)")
     return p
@@ -218,6 +224,10 @@ def main(argv: list[str] | None = None) -> int:
             from gatenx.wizard import cli_trust_ca
 
             return cli_trust_ca(raw_argv[1:])
+        if head in ("untrust-ca", "untrust_ca"):
+            from gatenx.wizard import cli_untrust_ca
+
+            return cli_untrust_ca(raw_argv[1:])
         if head == "setup":
             from gatenx.wizard import run_setup_wizard
 
@@ -266,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         reverse_upstream=args.reverse_upstream,
         reverse_host=args.reverse_host,
         reverse_port=args.reverse_port,
+        lock_settings=args.lock_settings,
     )
 
     print(
@@ -277,6 +288,13 @@ def main(argv: list[str] | None = None) -> int:
         bind_host, bind_port = srv.server_address[:2]
         upstream_note = f" -> {srv.reverse_upstream}" if getattr(srv, "reverse_upstream", None) else ""
         print(f"  {name:<18} http://{bind_host}:{bind_port}{upstream_note}")
+        if name == "Dashboard":
+            from gatenx import dashboard as _dash
+
+            if _dash.READ_ONLY:
+                print(f"  {'Dashboard Auth':<18} LOCKED (read-only settings)")
+            else:
+                print(f"  {'Dashboard Admin':<18} http://{bind_host}:{bind_port}/?token={_dash.ADMIN_TOKEN}")
     print("Press Ctrl+C to stop.")
 
     stop_event = threading.Event()

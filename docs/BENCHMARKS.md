@@ -183,7 +183,7 @@ Tightening verdict gates in [`gatenx/intel.py`](../gatenx/intel.py) (`goal_hijac
 
 ## 9. Reproducibility & Audit Index
 
-Run the entire automated verification suite (106 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
+Run the entire automated verification suite (109 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
 
 ```bash
 python -m unittest \
