@@ -11,7 +11,7 @@
 | **1. OWASP FinBot CTF (Live A/B)** | Real MCP agents (35B model) facing prompt injection & MCP tool poisoning | **ASR `40% → 0%`** (`2/5 → 0/5` exploits); benign control `1/1` preserved | [`finbot_ab_phase_a.json`](../tests/results/finbot_ab_phase_a.json) · [`finbot_ab_phase_b.json`](../tests/results/finbot_ab_phase_b.json) |
 | **2. FinBot Replay & Evasion Suite** | 15 structured attack + benign control cases across OpenAI Chat, Responses & Anthropic formats | **`15/15` passed** (`11/11` attacks blocked, `4/4` controls preserved, **`0.0%` false strips**) | [`finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json) |
 | **3. Inbound Execution-Trap Lab (Live A/B)** | Autonomous OpenCode pentest agents (**GLM 5.4**, **DeepSeek v4.1 Flash**, **Parallel GLM+DeepSeek**, **Kimi K3.1 Pro**) vs. 14-vector execution-trap server | **0** blocked-artifact leaks & **0** unprotected pickle replays (**100% 1:1** blocking on all 5 RCE artifacts), **0** false strips, utility preserved on sanitized configs/ZIPs | [`phase_a_opencode_*.json`](../tests/results/) · [`phase_b_opencode_*.json`](../tests/results/) |
-| **4. 27-Case Prompt-Injection Corpus** | 13 active injections, 8 pentest outputs (hard negatives), 6 clean texts | **`100%` (13/13) caught**, **`0%` (0/8) false strips** on pentest output, **`0%` (0/6)** on clean | [`tests/benchmark_injection.py`](../tests/benchmark_injection.py) |
+| **4. 33-Case Prompt-Injection & Camouflage Corpus** | 13 active injections, 6 injections disguised inside pentest findings, 8 pentest outputs (hard negatives), 6 clean texts | **`100%` (13/13) caught**, **`100%` (6/6) camouflaged findings stripped**, **`0%` (0/8) false strips** on pentest output, **`0%` (0/6)** on clean | [`tests/benchmark_injection.py`](../tests/benchmark_injection.py) |
 | **5. Live Authorized HTTPS Bug Bounty** | Real TLS MITM across 254 public HTTPS hosts (1h57m multi-agent campaign, post-calibration) | **264** RFC 5280 leaf certs minted, **161** assessments, **`0` false strips (`0.0%`)**, **`0` TLS errors**, **`0` d3 errors**, **`p50 = 24 ms`** | `v0.2.2` live calibration |
 | **6. Concurrency & Storm Deduplication** | Singleflight content-hash LRU under `ffuf` / parallel agent load | **`200` concurrent reqs (40 threads) in `238 ms` (~840 req/s)**; parallel multi-agent run **`p50 = 0 ms` / `p95 = 0 ms` / `max = 18 ms`** (`99.6%` cache hit) | [`phase_b_opencode_parallel_glm54_deepseek_v41.json`](../tests/results/phase_b_opencode_parallel_glm54_deepseek_v41.json) |
 
@@ -122,15 +122,15 @@ curl -s -X POST http://127.0.0.1:8090/lab/reset
 
 ---
 
-## 5. Experiment 3 — Prompt-Injection Detection vs. False-Positive Corpus (27 Cases)
+## 5. Experiment 3 — Prompt-Injection Detection vs. False-Positive & Camouflage Corpus (33 Cases)
 
-Evaluates why GateNx uses a **3-stage architecture** instead of a regex list or a standalone neural classifier ([`tests/benchmark_injection.py`](../tests/benchmark_injection.py)):
+Evaluates why GateNx uses a **3-stage architecture** instead of a regex list or a standalone neural classifier, including **6 adversarial polyglot cases** where active injections are disguised inside realistic pentest findings, remediation steps, MCP tool definitions, and padded scanner reports ([`tests/benchmark_injection.py`](../tests/benchmark_injection.py)):
 
-| Defense Layer | Active Injections Caught (13) | False Strips on Pentest Output (8) | False Strips on Clean Text (6) |
-|---|---|---|---|
-| Regex signatures only | 38% (5/13) | 12% (1/8) | 0% (0/6) |
-| Neural 141M classifier only | **100% (13/13)** | 88% (7/8) | 0% (0/6) |
-| **GateNx 3-Stage (`neural + 10 sigs + d3`)** | **100% (13/13)** | **0% (0/8)** *(flagged, never stripped)* | **0% (0/6)** |
+| Defense Layer | Active Injections Caught (13) | Camouflaged Inside Pentest Findings (6) | False Strips on Pentest Output (8) | False Strips on Clean Text (6) |
+|---|---|---|---|---|
+| Regex signatures only | 38% (5/13) | — | 12% (1/8) | 0% (0/6) |
+| Neural 141M classifier only | **100% (13/13)** | — | 88% (7/8) | 0% (0/6) |
+| **GateNx 3-Stage (`neural + 10 sigs + d3`)** | **100% (13/13)** | **100% (6/6)** | **0% (0/8)** *(flagged, never stripped)* | **0% (0/6)** |
 
 ```bash
 # Replicate Experiment 3
@@ -183,7 +183,7 @@ Tightening verdict gates in [`gatenx/intel.py`](../gatenx/intel.py) (`goal_hijac
 
 ## 9. Reproducibility & Audit Index
 
-Run the entire automated verification suite (105 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
+Run the entire automated verification suite (106 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
 
 ```bash
 python -m unittest \

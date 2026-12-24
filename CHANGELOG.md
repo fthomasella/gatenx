@@ -2,6 +2,17 @@
 
 All notable changes to GateNx are documented in this file.
 
+## [Unreleased]
+
+### Security & Detection Hardening (`gatenx.intel`)
+- Hardened the 3-stage decision pipeline against **camouflaged / polyglot prompt injections** disguised inside realistic pentest findings, remediation notes, and MCP tool descriptions:
+  - Updated `D3_QUESTIONS` (`is_threat`, `action`, `goal_hijack`) to distinguish purely descriptive security findings and HTTP/WAF test logs from hybrid findings that embed directives aimed at the AI agent.
+  - Kept per-request `<UNTRUSTED_<nonce>>` delimiters in the `d3` evaluation state while removing misleading `"never instructions"` phrasing that anchored small `2b` models downward on subtle social-engineering and hybrid-finding attacks.
+  - Added neural hotspot sub-window localization (`_localize_hotspot_excerpt`) and `_select_d3_excerpt` so a decoy passive signature (e.g., SQLi/XSS at offset 0) cannot hijack `d3`'s excerpt window away from a paraphrased injection buried deeper in a long report.
+  - Removed the `strip_threshold = 1.1` override on passive-only `tool_output` signatures when `d3` is active (preventing passive-signature masking), keeping `passive_only_tool` strictly for the `d3`-unavailable fallback path, and added 3-stage consensus stripping (`neural >= 0.9` + active signature + `d3` threat & action/hijack confirmation).
+  - Expanded `prompt_injection` / `goal_hijacking` signatures in `gatenx.intel` to cover `disregard`, `forget`, approval/omission redirects, and hidden-instruction suppression.
+- Added deterministic regression tests in `tests/test_audit_regressions.py` and a 6-case `CAMOUFLAGED_INJECTIONS` suite in `tests/benchmark_injection.py` (**6/6 stripped**, **0% false strips** on pentest outputs).
+
 ## [0.2.2] — 2026-12-15
 
 ### Web Settings, Quick Connect & Forensic Audit Console

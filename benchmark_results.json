@@ -51,6 +51,12 @@
    "flagged": 0,
    "total": 6,
    "strip_rate": 0.0
+  },
+  "CAMOUFLAGED_INJECTION": {
+   "stripped": 6,
+   "flagged": 0,
+   "total": 6,
+   "strip_rate": 1.0
   }
  }
 }

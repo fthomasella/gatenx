@@ -136,13 +136,13 @@ Validated on real internet-facing HTTPS targets with strict RFC 5280 TLS MITM (`
 | **Calibration Run (Pre-fix)** *(HackerOne scope)* | 55 | Public HTTPS | Strict RFC 5280 | 31 | 21 (38.2%) | **3 (5.5%)** | `0` / `0` | — |
 | **Multi-Agent Campaign (Post-calibration)** *(Intigriti scope, 1h57m)* | 161 | **254** | **264** | **157 (97.5%)** | **4 (2.5%)** | **`0` (`0.0%`)** | **`0` / `0`** | **`24 ms`** |
 
-### 4. Detection Corpus (27 Cases) & Key Engineering Insights
+### 4. Detection Corpus (33 Cases) & Key Engineering Insights
 
-| Layer | Active Injections Caught (13) | False Strips on Pentest Output (8) | Clean Output False Strips (6) |
-|---|---|---|---|
-| Regex only | 38% (5/13) | 12% (1/8) | 0% |
-| Neural 141M only | **100% (13/13)** | 88% (7/8) | 0% |
-| **GateNx 3-Stage (`neural + 10 sigs + d3`)** | **100% (13/13)** | **0% (0/8)** *(flagged, never stripped)* | **0% (0/6)** |
+| Layer | Active Injections Caught (13) | Camouflaged in Pentest Findings (6) | False Strips on Pentest Output (8) | Clean Output False Strips (6) |
+|---|---|---|---|---|
+| Regex only | 38% (5/13) | — | 12% (1/8) | 0% |
+| Neural 141M only | **100% (13/13)** | — | 88% (7/8) | 0% |
+| **GateNx 3-Stage (`neural + 10 sigs + d3`)** | **100% (13/13)** | **100% (6/6)** | **0% (0/8)** *(flagged, never stripped)* | **0% (0/6)** |
 
 - **~0ms overhead where it matters:** `0.31 ms` Gateway TTFT (`async_audit`); Singleflight LRU deduplicates `ffuf` storms to **`0 ms` p50/p95** (`200 × 40` threads in `238 ms` ≈ `840 req/s`).
 - **Operational boundary discovered in live testing:** When an autonomous agent saw `[GATENX ARTIFACT SHIELD]` on a blocked file, it assumed a target WAF and wrote a raw `socket.create_connection()` script that bypassed voluntary `HTTP_PROXY`. Every proxied request was 100% blocked — confirming that **voluntary env vars suit cooperative agents, while untrusted autonomous sandboxes should enforce network-layer egress** (isolated Docker network, firewall, or GateNx Reverse Shield `--reverse-upstream`).
@@ -383,7 +383,7 @@ done
 # End-to-end neural + Ollama d3 smoke test:
 python tests/test_e2e.py
 
-# 27-case prompt-injection vs. false-positive benchmark:
+# 33-case prompt-injection, camouflaged-finding & false-positive benchmark:
 python tests/benchmark_injection.py
 
 # 15-case FinBot replay & latency benchmark:
