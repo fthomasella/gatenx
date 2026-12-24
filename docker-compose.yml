@@ -19,7 +19,7 @@ services:
       - GATENX_CA_DIR=/data/ca
       - DASHBOARD_HOST=0.0.0.0
       - DASHBOARD_DOCKER_PORT_BIND=1
-      - GATENX_MODE=${GATENX_MODE:-balanced}
+      - GATENX_MODE=${GATENX_MODE:-strict}
       - GATENX_PROFILE=${GATENX_PROFILE:-generic}
       - GATENX_UPSTREAM=${GATENX_UPSTREAM:-http://host.docker.internal:11434}
       - GATENX_D3_MODEL=${GATENX_D3_MODEL:-d3:2b}

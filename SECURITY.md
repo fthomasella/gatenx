@@ -27,7 +27,7 @@ Because GateNx sits directly in the LLM and HTTP request path, we harden the gat
 - **SSRF protection:** the Content Scanner blocks loopback, private RFC 1918/ULA, and cloud metadata (`169.254.169.254`) targets by default (`SCANNER_ALLOW_PRIVATE=0`).
 - **XSS-safe Dashboard:** all untrusted log fields are HTML-escaped before rendering and served with `Content-Security-Policy` and `X-Content-Type-Options: nosniff`.
 - **Unicode anti-evasion:** NFKC normalization and zero-width invisible character stripping run before regex and neural scoring.
-- **Fail-closed defaults:** when detection layers are unavailable in `balanced`/`strict` modes, untrusted content fails closed.
+- **Secure & fail-closed defaults:** GateNx defaults to `strict` mode (`enforce` + `spotlighting` on the LLM Gateway, `strict` artifact blocking on the Content Scanner), and when detection layers are unavailable in `strict`/`balanced` modes, untrusted content fails closed.
 
 ## Threat Model
 

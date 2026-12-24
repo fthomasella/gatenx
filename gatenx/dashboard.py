@@ -869,7 +869,7 @@ td:first-child{font-weight:600}
     <div class="card">
       <h2>Policy &amp; Gateway</h2>
       <div class="field"><label for="s_mode">Security Preset</label>
-        <select id="s_mode"><option value="monitor">monitor (observe only)</option><option value="balanced">balanced (recommended)</option><option value="strict">strict (maximum enforcement)</option></select>
+        <select id="s_mode"><option value="strict">strict (recommended — full enforcement)</option><option value="balanced">balanced (async audit + sanitize)</option><option value="monitor">monitor (observe only)</option></select>
       </div>
       <div class="field"><label for="s_profile">Directive Persona Profile</label>
         <select id="s_profile"><option value="generic">generic (all agents)</option><option value="pentest">pentest (security testing)</option></select>
@@ -1156,10 +1156,10 @@ function populateSettings(resp){
  metaInfo=resp.meta||metaInfo;
  document.getElementById('lanEnvBtn').textContent='LAN / External IP ('+metaInfo.lan_ip+')';
  document.getElementById('settingsPathHint').textContent='Saved to: '+(metaInfo.settings_path||'settings.json');
- document.getElementById('s_mode').value=s.mode||'balanced';
+ document.getElementById('s_mode').value=s.mode||'strict';
  document.getElementById('s_profile').value=s.profile||'generic';
  const gw=s.gateway||{};
- document.getElementById('s_assess').value=gw.assessment_mode||'async_audit';
+ document.getElementById('s_assess').value=gw.assessment_mode||'enforce';
  document.getElementById('s_directive').checked=gw.inject_directive!==false;
  document.getElementById('s_spotlight').checked=!!gw.spotlighting;
  document.getElementById('s_outbound').checked=gw.outbound_audit!==false;
@@ -1170,7 +1170,7 @@ function populateSettings(resp){
 
  const sc=s.scanner||{}, ash=sc.artifact_shield||{};
  document.getElementById('s_art_en').checked=ash.enabled!==false;
- document.getElementById('s_art_mode').value=ash.action_mode||'sanitize';
+ document.getElementById('s_art_mode').value=ash.action_mode||'strict';
  document.getElementById('s_art_pkl').checked=ash.block_pickles!==false;
  document.getElementById('s_art_pyc').checked=ash.strip_pyc!==false;
  document.getElementById('s_art_git').checked=ash.sanitize_git_config!==false;

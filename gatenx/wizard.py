@@ -754,11 +754,11 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
 
     # ── Step 2: Policy preset + Ollama d3 auto-detection ─────────────
     print(_c("1", "Step 2/6 — Policy Preset & Ollama d3 Decision Model"))
-    print("  [1] balanced (recommended — ~0ms TTFT, sanitizes .git/AWS/SSH/kubeconfig & blocks RCE artifacts)")
-    print("  [2] monitor  (observe & log only — safe initial rollout)")
-    print("  [3] strict   (enforce tool-output stripping, spotlighting & strict artifact blocking)")
+    print("  [1] strict   (recommended — enforces tool-output neutralization, spotlighting & strict artifact blocking)")
+    print("  [2] balanced (low-latency async audit, sanitizes .git/AWS/SSH/kubeconfig & blocks RCE artifacts)")
+    print("  [3] monitor  (observe & log only — safe initial rollout)")
     mode_choice = _prompt("Select preset [1-3] (default 1): ", "1", non_interactive=non_interactive)
-    mode_val = {"1": "balanced", "2": "monitor", "3": "strict"}.get(mode_choice, "balanced")
+    mode_val = {"1": "strict", "2": "balanced", "3": "monitor"}.get(mode_choice, "strict")
 
     from gatenx import intel as _intel
 
@@ -779,7 +779,7 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
     merged, errs = validate_and_merge_settings(cur, patch)
     if not errs:
         save_settings(merged)
-        _ok(f"Saved balanced configuration -> {SETTINGS_PATH} (mode={merged['mode']}, d3_model={merged['intel']['d3_model']})")
+        _ok(f"Saved configuration -> {SETTINGS_PATH} (mode={merged['mode']}, d3_model={merged['intel']['d3_model']})")
         if _port_open(DASHBOARD_PORT):
             if _hot_reload_running_dashboard(merged):
                 _ok("Hot-reloaded settings into running GateNx instance.")

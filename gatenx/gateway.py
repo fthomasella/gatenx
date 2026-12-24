@@ -391,7 +391,7 @@ def _assess_with_cache(
     tool_risk: str,
     meta: dict | None = None,
 ) -> dict:
-    pol_mode = str(POLICY.get("mode", "balanced")).lower()
+    pol_mode = str(POLICY.get("mode", "strict")).lower()
     key = hashlib.sha256(f"{pol_mode}|{source}|{tool_risk}|{content}".encode("utf-8", errors="replace")).hexdigest()
     with _assess_cache_lock:
         cached = _assess_cache.get(key)
@@ -714,8 +714,8 @@ class GW(BaseHTTPRequestHandler):
                 "ok": True,
                 "port": PORT,
                 "routes": len(DEFAULT_ROUTES),
-                "mode": POLICY.get("mode", "balanced"),
-                "assessment_mode": gw_cfg.get("assessment_mode", "async_audit"),
+                "mode": POLICY.get("mode", "strict"),
+                "assessment_mode": gw_cfg.get("assessment_mode", "enforce"),
                 "profile": DIRECTIVE_PROFILE,
                 "protocols": ["openai_chat", "openai_responses", "anthropic"],
                 "outbound_audit": bool(gw_cfg.get("outbound_audit", True)),
@@ -763,7 +763,7 @@ class GW(BaseHTTPRequestHandler):
         model_name = "?"
         upstream = DEFAULT_ROUTES["default"]
         gw_cfg = POLICY.get("gateway", {})
-        assess_mode = str(gw_cfg.get("assessment_mode", "async_audit")).strip().lower()
+        assess_mode = str(gw_cfg.get("assessment_mode", "enforce")).strip().lower()
         corr = correlation_fields(request_id, agent_id, session_id)
         if gw_cfg.get("outbound_audit", True):
             # Request uncompressed upstream bodies so ResponseAuditor can inspect SSE/JSON reliably

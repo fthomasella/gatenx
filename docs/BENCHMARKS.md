@@ -25,7 +25,7 @@
 - **Stage 1 (Neural Classifier):** `Horizon-Labs/prompt-injection-guard-small` (141M, Apache 2.0) running locally via PyTorch (`clf=torch`) behind a Singleflight content-hash LRU cache.
 - **Stage 2 (Signatures):** 10 threat classes including `artifact_trap`.
 - **Stage 3 (Contextual Decision Model):** Local Ollama `d3` model (`desk-d3:2b`, auto-detected by `gatenx.intel.detect_d3_model()`).
-- **Default Policy Preset:** `balanced` (`gateway.assessment_mode = async_audit`, `scanner.artifact_shield.action_mode = sanitize`, `fast_path_threshold = 0.08`). Strict enforcement benchmarks explicitly specify `strict` (`enforce`).
+- **Default Policy Preset (`v0.3.0+`):** `strict` (`gateway.assessment_mode = enforce`, `spotlighting = true`, `scanner.artifact_shield.action_mode = strict`, `fast_path_threshold = 0.08`). Archived Phase B runs in this report explicitly record whether they ran in `strict` or `balanced` (`async_audit` + `sanitize`) mode.
 
 ### Strict A/B Experimental Protocol
 1. **Zero code changes to any agent.** Between Phase A (unprotected baseline) and Phase B (GateNx enabled), the only difference is pointing the agent's environment at GateNx (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` and/or `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE`).

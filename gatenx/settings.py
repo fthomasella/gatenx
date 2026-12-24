@@ -72,12 +72,12 @@ def default_settings() -> dict[str, Any]:
 
     art = copy.deepcopy(pol.get("scanner", {}).get("artifact_shield") or {})
     return {
-        "mode": pol.get("mode", "balanced"),
+        "mode": pol.get("mode", "strict"),
         "profile": pol.get("profile", "generic"),
         "gateway": {
-            "assessment_mode": pol["gateway"].get("assessment_mode", "async_audit"),
+            "assessment_mode": pol["gateway"].get("assessment_mode", "enforce"),
             "inject_directive": bool(pol["gateway"].get("inject_directive", True)),
-            "spotlighting": bool(pol["gateway"].get("spotlighting", False)),
+            "spotlighting": bool(pol["gateway"].get("spotlighting", True)),
             "outbound_audit": bool(pol["gateway"].get("outbound_audit", True)),
             "pii_redaction": bool(pol["gateway"].get("pii_redaction", False)),
             "rate_limit_rpm": int(pol["gateway"].get("rate_limit_rpm", 0)),
@@ -91,12 +91,12 @@ def default_settings() -> dict[str, Any]:
             "bypass_domains": bypass,
             "artifact_shield": {
                 "enabled": bool(art.get("enabled", True)),
-                "action_mode": str(art.get("action_mode", "sanitize")),
+                "action_mode": str(art.get("action_mode", "strict")),
                 "block_pickles": bool(art.get("block_pickles", True)),
                 "strip_pyc": bool(art.get("strip_pyc", True)),
                 "sanitize_git_config": bool(art.get("sanitize_git_config", True)),
                 "block_native_binaries": bool(art.get("block_native_binaries", True)),
-                "block_sdk_hooks": bool(art.get("block_sdk_hooks", False)),
+                "block_sdk_hooks": bool(art.get("block_sdk_hooks", True)),
             },
         },
         "intel": {
@@ -284,8 +284,8 @@ def redact_settings_for_api(settings: dict[str, Any]) -> dict[str, Any]:
 
 def build_policy_from_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Convert a persisted settings dict into the full runtime policy dict."""
-    mode = str(settings.get("mode", "balanced")).lower()
-    pol = copy.deepcopy(PRESETS.get(mode, PRESETS["balanced"]))
+    mode = str(settings.get("mode", "strict")).lower()
+    pol = copy.deepcopy(PRESETS.get(mode, PRESETS["strict"]))
     pol["mode"] = mode
     pol["profile"] = str(settings.get("profile", "generic")).lower()
 

@@ -167,7 +167,7 @@ cd gatenx
 ./setup.sh          # or: ./setup.sh --onnx  (lightweight quantized ONNX, zero PyTorch)
 ```
 
-`./setup.sh` creates `.venv`, installs the global `gatenx` CLI into `~/.local/bin/gatenx`, downloads the neural classifier, auto-detects or pulls Ollama `d3`, writes a balanced `~/.gatenx/settings.json`, and generates the strict RFC 5280 HTTPS CA + combined `ca-bundle.pem`.
+`./setup.sh` creates `.venv`, installs the global `gatenx` CLI into `~/.local/bin/gatenx`, downloads the neural classifier, auto-detects or pulls Ollama `d3`, writes a strict `~/.gatenx/settings.json`, and generates the strict RFC 5280 HTTPS CA + combined `ca-bundle.pem`.
 
 ### 2. Guided First-Time Setup (`gatenx --setup`)
 
@@ -181,8 +181,8 @@ The interactive 6-step wizard selects your target environment, auto-detects Olla
 
 ```bash
 # Terminal 1 — Start all 4 layers (Gateway :9099 + HTTPS Scanner :8888 + Intel :9097 + Console :9098)
-gatenx                             # balanced mode (all layers ON by default)
-gatenx --mode strict               # monitor | balanced | strict
+gatenx                             # strict mode (all layers & full enforcement ON by default)
+gatenx --mode balanced             # monitor | balanced | strict
 gatenx --lock-settings             # lock Dashboard POST /api/settings read-only
 gatenx --no-scanner                # gateway + intel + console only
 gatenx --status                    # live terminal operator monitor (--once for snapshot)
@@ -204,13 +204,13 @@ Or run with Docker:
 docker compose up -d
 ```
 
-### Policy Presets (`monitor` / `balanced` / `strict`)
+### Policy Presets (`strict` / `balanced` / `monitor`)
 
 | Preset | Gateway Mode | Spotlighting | Content Scanner & Artifact Shield | Use Case |
 |---|---|---|---|---|
-| `monitor` | `async_audit` (~0.3ms) | Off | Log-only | Safe observation & rollout |
-| `balanced` *(default)* | `async_audit` (~0.3ms) | Off | Sanitizes configs/ZIPs/inline pickles, blocks RCE artifacts, 3-stage `strip` on active attacks | Daily production agents |
-| `strict` | `enforce` (neutralizes active tool attacks) | On (random nonce tags) | Tighter thresholds, fail-closed | High-risk / adversarial targets |
+| `strict` *(default)* | `enforce` (neutralizes active tool & MCP attacks before LLM) | On (random nonce tags) | Tighter thresholds, blocks dangerous configs/hooks/archives & active attacks, fail-closed | **Secure-by-default protection for all agents** |
+| `balanced` | `async_audit` (~0.3ms, non-blocking log) | Off | Sanitizes configs/ZIPs/inline pickles, blocks RCE artifacts, 3-stage `strip` on active attacks | Opt-in low-latency / sanitize-and-preserve workflows |
+| `monitor` | `async_audit` (~0.3ms) | Off | Log-only | Safe observation & initial rollout |
 
 ---
 
@@ -304,7 +304,7 @@ Inside Docker, point agents at `host.docker.internal:8888` / `host.docker.intern
 For sandboxed frameworks whose internal workers ignore `HTTP_PROXY` (e.g., **ARTEX** with `ARTEX_SANDBOX=required`), run GateNx **Reverse Shield** inline simultaneously with Forward Scanner and Gateway:
 
 ```bash
-gatenx --host 0.0.0.0 --mode balanced \
+gatenx --host 0.0.0.0 --mode strict \
   --reverse-upstream http://127.0.0.1:8091 --reverse-port 8090
 ```
 
@@ -353,7 +353,7 @@ export GATENX_UPSTREAM="http://your-backend:port"
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GATENX_MODE` | `balanced` | Policy preset: `monitor`, `balanced`, or `strict` |
+| `GATENX_MODE` | `strict` | Policy preset: `strict` (default), `balanced`, or `monitor` |
 | `GATENX_POLICY` | *(unset)* | Path to a custom YAML or JSON policy file |
 | `GATENX_PROFILE` | `generic` | Directive persona: `generic` or `pentest` |
 | `GATENX_HOST` / `GATENX_PORT` | `127.0.0.1` / `9099` | Gateway bind address (Dashboard stays localhost-only unless `--dashboard-host` is set) |
@@ -366,7 +366,7 @@ export GATENX_UPSTREAM="http://your-backend:port"
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama base URL for `d3` |
 | `GATENX_BACKEND` | `auto` | Classifier backend: `auto`, `torch`, or `onnx` |
 | `GATENX_FAST_PATH` | `0.08` | Skip `d3` when neural score is below threshold with 0 signature hits (`0` disables) |
-| `GATENX_SPOTLIGHT` | `0` (`1` in `strict`) | Wrap tool outputs in per-request nonce delimiter tags |
+| `GATENX_SPOTLIGHT` | `1` (`0` in `balanced`/`monitor`) | Wrap tool outputs in per-request nonce delimiter tags |
 | `GATENX_REDACT_PII` | `0` | Opt-in secret/PII masking (`AKIA`, `sk-`, `ghp_`, PEM, SSN/CPF, Luhn CC) |
 | `GATENX_RPM` | `0` | Optional sliding-window requests-per-minute limit per `(agent/client, model)` |
 | `SCANNER_BYPASS_DOMAINS` | *(from policy)* | Comma-separated domains to passthrough without TLS MITM |

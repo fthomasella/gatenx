@@ -4,6 +4,12 @@ All notable changes to GateNx are documented in this file.
 
 ## [0.3.0] — 2026-12-24
 
+### Secure-by-Default Policy (`gatenx.policy`, `gatenx.settings`, `gatenx.wizard`, `gatenx.dashboard`, `setup.sh`, `docker-compose.yml`)
+- Changed the default policy preset from `balanced` (`async_audit`) to **`strict`** across the policy engine, CLI, setup wizard, Web Console, `setup.sh`, and `docker-compose.yml`:
+  - Out of the box, Layer 2 Gateway now runs in `enforce` mode with per-request nonce `spotlighting` (actively neutralizing MCP tool poisoning and indirect prompt injection *before* reaching the LLM instead of logging asynchronously after delivery), and Layer 1 Artifact Shield runs in `strict` blocking mode.
+  - Verified on the 33-case injection & camouflage corpus under `strict`: **100% (13/13)** active injections stripped, **100% (6/6)** camouflaged pentest-finding injections stripped, and **0% (0/8)** false strips on legitimate pentest outputs.
+  - `balanced` (`--mode balanced` / `GATENX_MODE=balanced`) and `monitor` remain available as explicit opt-in presets.
+
 ### Anti-Memory-Bomb, npm Lifecycle & Slow-Drip Tarpit Defenses (`gatenx.artifact_scanner`, `gatenx.scanner`, `gatenx.guardrails`, `gatenx.gateway`, `gatenx.intel`, `gatenx.dashboard`, `gatenx.status`)
 - **Parser Memory Bombs, Decompression Bombs & Tarbomb Header Guards (`gatenx.artifact_scanner`, `gatenx.scanner`):**
   - Added deterministic parser-bomb inspection (`scan_memory_bomb_text`, `scan_decompression_bomb`) blocking XML Billion Laughs / Quadratic Blowup entity expansion, YAML anchor/alias DAG expansion bombs, deeply nested JSON payloads (`>= 500` depth), and standalone `.gz`/`.bz2`/`.xz`/zlib decompression bombs (including nested bombs inside ZIP/OOXML/TAR archives).

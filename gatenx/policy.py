@@ -1,7 +1,7 @@
 """Zero-dependency YAML/JSON policy engine with monitor / balanced / strict presets.
 
 Configure via:
-  - GATENX_MODE=monitor|balanced|strict   (default: balanced)
+  - GATENX_MODE=monitor|balanced|strict   (default: strict)
   - GATENX_POLICY=/path/to/policy.yaml    (optional YAML or JSON overrides)
   - GATENX_SPOTLIGHT=1                    (optional spotlighting override)
 """
@@ -260,10 +260,10 @@ def load_policy(
     effective_mode = (
         mode
         or os.environ.get("GATENX_MODE", "").strip().lower()
-        or str(file_data.get("mode", "balanced")).lower()
+        or str(file_data.get("mode", "strict")).lower()
     )
     if effective_mode not in PRESETS:
-        effective_mode = "balanced"
+        effective_mode = "strict"
 
     policy = _deep_merge(PRESETS[effective_mode], file_data)
     policy["mode"] = effective_mode

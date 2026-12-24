@@ -1600,7 +1600,7 @@ def scan_artifact(
       - block_sdk_hooks (bool, default False in balanced, True in strict)
     """
     pol = policy or {}
-    mode = str(pol.get("mode", "balanced")).lower()
+    mode = str(pol.get("mode", "strict")).lower()
     cfg = pol.get("scanner", {}).get("artifact_shield", {})
     if not cfg.get("enabled", True):
         return {"action": "pass", "findings": [], "modified_body": None, "modified_headers": None, "modified_content_type": None, "warning_header": None}

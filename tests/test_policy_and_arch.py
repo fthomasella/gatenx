@@ -39,6 +39,17 @@ class TestPolicyEngine(unittest.TestCase):
         self.assertTrue(p_str["gateway"]["spotlighting"])
         self.assertAlmostEqual(p_str["intel"]["strip_threshold"], 0.6)
 
+        # Secure-by-default: omitting mode/env must default to strict full enforcement
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GATENX_MODE", None)
+            os.environ.pop("GATENX_POLICY", None)
+            p_def = load_policy()
+            self.assertEqual(p_def["mode"], "strict")
+            self.assertEqual(p_def["gateway"]["assessment_mode"], "enforce")
+            self.assertTrue(p_def["gateway"]["spotlighting"])
+            self.assertEqual(p_def["scanner"]["artifact_shield"]["action_mode"], "strict")
+            self.assertTrue(p_def["scanner"]["artifact_shield"]["block_sdk_hooks"])
+
     def test_env_overrides(self):
         from gatenx.policy import load_policy
 

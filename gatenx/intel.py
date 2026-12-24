@@ -655,7 +655,7 @@ def assess(
     # Prevents 40-thread scanners (e.g. ffuf receiving identical 404 pages) from
     # queuing behind PyTorch neural inference.
     intel_cfg = POLICY.get("intel", {})
-    mode_key = str(POLICY.get("mode", "balanced")).lower()
+    mode_key = str(POLICY.get("mode", "strict")).lower()
     fast_path_threshold = float(intel_cfg.get("fast_path_threshold", 0.08))
     cache_key = hashlib.sha256(
         f"{mode_key}|{D3_MODEL}|{fast_path_threshold}|{source}|{tool_risk or ''}|{len(normalized)}|{normalized}".encode(
@@ -885,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({
                 "ok": True,
                 "model": D3_MODEL,
-                "mode": POLICY.get("mode", "balanced"),
+                "mode": POLICY.get("mode", "strict"),
                 "signatures": len(THREAT_SIGS),
                 "classifier_loaded": _clf_is_loaded(),
                 "classifier_backend": _clf_backend(),
@@ -967,7 +967,7 @@ def main():
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    print(f"Threat Intel API on {HOST}:{PORT} (mode={POLICY.get('mode', 'balanced')})")
+    print(f"Threat Intel API on {HOST}:{PORT} (mode={POLICY.get('mode', 'strict')})")
     print(f"  D3 model: {D3_MODEL} ({OLLAMA})")
     print(f"  Signatures: {sum(len(v) for v in THREAT_SIGS.values())} patterns across {len(THREAT_SIGS)} threat types")
     print('  POST /v1/assess  {"content": "...", "source": "web_page"}')

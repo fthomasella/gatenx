@@ -1,4 +1,4 @@
-# GateNx — Strict Policy (maximum protection)
+# GateNx — Strict Policy (recommended default — full enforcement)
 # - Gateway runs synchronous assessment, neutralizes confirmed active attacks in tool outputs,
 #   and wraps untrusted tool outputs with per-request spotlighting delimiters
 # - Tighter thresholds across all layers; fail-closed everywhere

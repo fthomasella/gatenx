@@ -5,7 +5,7 @@
 #   1. Creates a Python virtual environment and installs the `gatenx` CLI (zero core deps)
 #   2. Installs optional neural classifier dependencies (PyTorch or lightweight ONNX)
 #   3. Downloads the HuggingFace model (~600MB PyTorch / ~300MB ONNX, one time)
-#   4. Auto-detects (or pulls) the Ollama d3 decision model & writes balanced settings.json
+#   4. Auto-detects (or pulls) the Ollama d3 decision model & writes strict settings.json
 #   5. Generates the RFC 5280 HTTPS Scanner CA certificate (~/.content-scanner/ca.pem)
 #   6. Runs all GateNx security, artifact, multi-agent & architecture test suites
 #
@@ -142,9 +142,9 @@ else
   fi
 fi
 
-# ── 7. Initialize balanced ~/.gatenx/settings.json & HTTPS CA cert ───
+# ── 7. Initialize strict ~/.gatenx/settings.json & HTTPS CA cert ─────
 echo ""
-info "Configuring balanced defaults (~/.gatenx/settings.json) & HTTPS Scanner CA..."
+info "Configuring strict defaults (~/.gatenx/settings.json) & HTTPS Scanner CA..."
 python3 - "$DETECTED_D3" <<'PY'
 import sys
 from gatenx.settings import SETTINGS_PATH, load_saved_settings, save_settings
@@ -159,7 +159,7 @@ if detected_d3 and cfg.get("intel", {}).get("d3_model") != detected_d3:
     changed = True
 if changed:
     save_settings(cfg)
-    print(f"  Saved balanced settings -> {SETTINGS_PATH} (mode={cfg['mode']}, d3_model={cfg['intel']['d3_model']})")
+    print(f"  Saved default settings -> {SETTINGS_PATH} (mode={cfg['mode']}, d3_model={cfg['intel']['d3_model']})")
 else:
     print(f"  Kept existing settings -> {SETTINGS_PATH} (mode={cfg['mode']}, d3_model={cfg['intel']['d3_model']})")
 
@@ -169,7 +169,7 @@ else:
     build_ca_bundle()
     print(f"  HTTPS Scanner CA ready -> {CA_CERT} (combined bundle: {CA_BUNDLE})")
 PY
-ok "Default balanced config & HTTPS CA ready"
+ok "Default strict config & HTTPS CA ready"
 
 # ── 8. Run tests ─────────────────────────────────────────────────────
 if [ "$SKIP_TESTS" = false ]; then

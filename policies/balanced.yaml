@@ -1,4 +1,4 @@
-# GateNx — Balanced Policy (recommended default)
+# GateNx — Balanced Policy (opt-in low-latency / sanitize mode)
 # - Gateway runs non-blocking async assessment (zero TTFT overhead) + injects directive
 # - Content Scanner runs full 3-stage pipeline (neural + signatures + d3) and strips active attacks
 mode: balanced

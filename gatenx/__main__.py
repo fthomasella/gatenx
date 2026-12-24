@@ -6,7 +6,7 @@ Dashboard (:9098) inside ONE Python process so all layers share a single neural
 classifier in RAM.
 
 Usage:
-    gatenx                                    # start all 4 layers (balanced mode)
+    gatenx                                    # start all 4 layers (strict mode)
     gatenx --setup                            # interactive onboarding wizard
     gatenx run --claude [args...]             # launch Claude Code protected
     gatenx run --codex [args...]              # launch Codex CLI protected
@@ -172,8 +172,8 @@ COMMANDS:
 
 EXAMPLES:
   gatenx --setup                        First-time guided setup & live HTTPS verification
-  gatenx                                Start all GateNx protection layers (balanced mode)
-  gatenx --mode strict                  Start in strict enforcement mode
+  gatenx                                Start all GateNx protection layers (strict mode)
+  gatenx --mode balanced                Start in balanced mode (async audit + sanitize)
   gatenx run --claude                   Open Claude Code protected on both Scanner & Gateway
   gatenx run --scanner-only --opencode  Open OpenCode with HTTP/HTTPS Artifact Shield only
   gatenx run --help                     Show all options for `gatenx run`
@@ -191,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--setup", action="store_true", help="Run the interactive setup & live HTTPS verification wizard")
     p.add_argument("--non-interactive", action="store_true", help="Use recommended defaults without prompting (for --setup)")
     p.add_argument("--no-browser", action="store_true", help="Do not auto-open the Dashboard browser window during --setup")
-    p.add_argument("--mode", choices=["monitor", "balanced", "strict"], help="Policy preset (default: balanced)")
+    p.add_argument("--mode", choices=["monitor", "balanced", "strict"], help="Policy preset (default: strict)")
     p.add_argument("--policy", help="Path to a YAML or JSON policy file")
     p.add_argument("--profile", choices=["generic", "pentest"], help="Directive persona profile")
     p.add_argument("--host", help="Bind host for Gateway & Scanner (default: 127.0.0.1; Dashboard stays localhost-only)")
