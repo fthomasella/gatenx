@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gatenx"
 version = "0.3.0"
-description = "Zero-trust, local-first prompt-injection & MCP security gateway for AI agents."
+description = "Drop-in local firewall for offensive & coding AI agents (ARTEX, Strix, OpenHack, Claude Code, Codex, MCP)."
 readme = "README.md"
 authors = [{ name = "Fernando M. Thomasella" }]
 license = { text = "Apache-2.0" }
