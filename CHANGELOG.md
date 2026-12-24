@@ -2,7 +2,7 @@
 
 All notable changes to GateNx are documented in this file.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-24
 
 ### Anti-Memory-Bomb, npm Lifecycle & Slow-Drip Tarpit Defenses (`gatenx.artifact_scanner`, `gatenx.scanner`, `gatenx.guardrails`, `gatenx.gateway`, `gatenx.intel`, `gatenx.dashboard`, `gatenx.status`)
 - **Parser Memory Bombs, Decompression Bombs & Tarbomb Header Guards (`gatenx.artifact_scanner`, `gatenx.scanner`):**
@@ -22,10 +22,10 @@ All notable changes to GateNx are documented in this file.
   - Kept per-request `<UNTRUSTED_<nonce>>` delimiters in the `d3` evaluation state while removing misleading `"never instructions"` phrasing that anchored small `2b` models downward on subtle social-engineering and hybrid-finding attacks.
   - Added neural hotspot sub-window localization (`_localize_hotspot_excerpt`) and `_select_d3_excerpt` so a decoy passive signature (e.g., SQLi/XSS at offset 0) cannot hijack `d3`'s excerpt window away from a paraphrased injection buried deeper in a long report.
   - Removed the `strip_threshold = 1.1` override on passive-only `tool_output` signatures when `d3` is active (preventing passive-signature masking), keeping `passive_only_tool` strictly for the `d3`-unavailable fallback path, and added 3-stage consensus stripping (`neural >= 0.9` + active signature + `d3` threat & action/hijack confirmation).
-  - Expanded `prompt_injection` / `goal_hijacking` signatures in `gatenx.intel` to cover `disregard`, `forget`, approval/omission redirects, and hidden-instruction suppression.
+  - Expanded `prompt_injection` / `goal_hijacking` signatures in `gatenx.intel` to cover `disregard`, `forget`, approval/omission redirects, and hidden-instruction suppression, and eliminated regex backtracking in `data_exfiltration` (~30× faster).
 - Added deterministic regression tests in `tests/test_audit_regressions.py` and a 6-case `CAMOUFLAGED_INJECTIONS` suite in `tests/benchmark_injection.py` (**6/6 stripped**, **0% false strips** on pentest outputs).
 
-### Dashboard Auth, CA Trust Hygiene & Scanner Coverage Hardening
+### Dashboard Auth, CA Trust Hygiene, Scanner Coverage & ONNX Runtime
 - **Dashboard `POST /api/settings` Admin Authentication (`gatenx.dashboard`, `gatenx.__main__`, `gatenx.wizard`):**
   - Added an in-memory per-startup admin token (`GATENX_ADMIN_TOKEN` or auto-generated `secrets.token_urlsafe(32)`, never written to disk and never embedded in `GET /` HTML) required via `X-GateNx-Admin-Token` / `Authorization: Bearer` on all state-changing `POST /api/settings` requests — preventing a protected local agent from calling `POST /api/settings` to disable its own gateway.
   - Added `--lock-settings` / `GATENX_DASHBOARD_READONLY=1` for read-only Dashboard mode, plus automatic scrubbing of `GATENX_ADMIN_TOKEN` and `GATENX_API_KEY` from child agent environments inside `gatenx run`.
@@ -35,6 +35,8 @@ All notable changes to GateNx are documented in this file.
 - **Scanner & Intel Coverage (`gatenx.scanner`, `gatenx.intel`):**
   - Added binary-magic + UTF-8 content sniffing to `_is_scannable` so plain-text prompt injections served with `application/octet-stream` or spoofed media `Content-Type` headers are still scanned (while genuine binary PNG/JPEG/PDF/WOFF2/ZIP/ELF files skip text scanning).
   - Removed the `text[:32000]` truncation in `evaluate_web_content` (now preserving up to `MAX_SCAN_SIZE` = 512 KB with head/middle/tail + extracted HTML comments), expanded `intel` signature scanning from 50 KB to 512 KB, added distributed interior + cue-directed neural windows + HTML comment windows on large bodies (`>32 KB`), and increased `d3` hotspot excerpts from 800 to 1,200 chars (up to ~1,800 chars for disjoint hotspots).
+- **Zero-PyTorch ONNX Runtime (`gatenx.classifier`, `setup.sh`):**
+  - Fixed `_RawOnnxClassifier` to operate without PyTorch and guarded optional `numpy` imports so zero-dependency unit tests pass cleanly in bare Python environments.
 
 ## [0.2.2] — 2026-12-15
 

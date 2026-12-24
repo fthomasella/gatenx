@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gatenx"
-version = "0.2.2"
+version = "0.3.0"
 description = "Zero-trust, local-first prompt-injection & MCP security gateway for AI agents."
 readme = "README.md"
 authors = [{ name = "Fernando M. Thomasella" }]
