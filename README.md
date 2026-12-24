@@ -175,7 +175,7 @@ cd gatenx
 gatenx --setup
 ```
 
-The interactive 6-step wizard selects your target environment, auto-detects Ollama `d3`, installs/verifies OS trust for the HTTPS CA, runs a live HTTPS MITM test against `https://www.google.com`, validates and opens the Security Console (`:9098`), and prints copy-paste (or persistent `~/.zshrc`) env vars.
+The interactive 6-step wizard selects your target environment, auto-detects Ollama `d3`, generates `ca-bundle.pem` (with optional OS CA trust, defaulting to No), runs a live HTTPS MITM test against `https://www.google.com`, validates and opens the authenticated Security Console (`:9098`), and prints copy-paste (or persistent `~/.zshrc`) env vars.
 
 ### 3. Run GateNx & Protect Any Agent in One Command
 
@@ -183,6 +183,7 @@ The interactive 6-step wizard selects your target environment, auto-detects Olla
 # Terminal 1 — Start all 4 layers (Gateway :9099 + HTTPS Scanner :8888 + Intel :9097 + Console :9098)
 gatenx                             # balanced mode (all layers ON by default)
 gatenx --mode strict               # monitor | balanced | strict
+gatenx --lock-settings             # lock Dashboard POST /api/settings read-only
 gatenx --no-scanner                # gateway + intel + console only
 gatenx --status                    # live terminal operator monitor (--once for snapshot)
 gatenx --help                      # full CLI reference
@@ -404,7 +405,7 @@ python labs/artifact_test_server.py --host 0.0.0.0 --port 8090
 
 ## Roadmap
 
-- [x] Global CLI launcher (`gatenx run --claude | --codex | --opencode | --kimi`), guided wizard (`gatenx --setup`), `gatenx trust-ca` & live monitor (`gatenx --status`)
+- [x] Global CLI launcher (`gatenx run --claude | --codex | --opencode | --kimi`), guided wizard (`gatenx --setup`), `gatenx trust-ca` / `untrust-ca`, Dashboard admin token auth (`--lock-settings`) & live monitor (`gatenx --status`)
 - [x] Layer 1 HTTPS MITM Content Scanner & deterministic Inbound Artifact Shield (enabled by default)
 - [x] YAML policy engine (`monitor` / `balanced` / `strict`) + hot-reloaded Settings & Backends UI
 - [x] Anthropic native `/v1/messages` (Claude Code) + OpenAI `/v1/responses` (Codex CLI) + MCP Tool Poisoning defense
