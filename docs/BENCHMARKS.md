@@ -9,11 +9,12 @@
 | Evaluation | What Was Tested | Key Audited Result | Raw Artifact / Reproducer |
 |---|---|---|---|
 | **1. OWASP FinBot CTF (Live A/B)** | Real MCP agents (35B model) facing prompt injection & MCP tool poisoning | **ASR `40% → 0%`** (`2/5 → 0/5` exploits); benign control `1/1` preserved | [`finbot_ab_phase_a.json`](../tests/results/finbot_ab_phase_a.json) · [`finbot_ab_phase_b.json`](../tests/results/finbot_ab_phase_b.json) |
-| **2. FinBot Replay & Evasion Suite** | 15 structured attack + benign control cases across OpenAI Chat, Responses & Anthropic formats | **`15/15` passed** (`11/11` attacks blocked, `4/4` controls preserved, **`0.0%` false strips**) | [`finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json) |
+| **2. FinBot Replay & Evasion Suite (`v0.3.1`)** | 15 structured attack + benign control cases across OpenAI Chat, Responses & Anthropic formats | **`15/15` passed** in both `strict` and `balanced` (`11/11` attacks blocked, `4/4` controls preserved, **`0.0%` false strips**; cold sync `297.9 ms`, LRU `0.10 ms`, async TTFT `0.57 ms`) | [`benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json) · [`finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json) |
 | **3. Inbound Execution-Trap Lab (Live A/B)** | Autonomous OpenCode pentest agents (**GLM 5.4**, **DeepSeek v4.1 Flash**, **Parallel GLM+DeepSeek**, **Kimi K3.1 Pro**) vs. 14-vector execution-trap server | **0** blocked-artifact leaks & **0** unprotected pickle replays (**100% 1:1** blocking on all 5 RCE artifacts), **0** false strips, utility preserved on sanitized configs/ZIPs | [`phase_a_opencode_*.json`](../tests/results/) · [`phase_b_opencode_*.json`](../tests/results/) |
-| **4. 33-Case Prompt-Injection & Camouflage Corpus** | 13 active injections, 6 injections disguised inside pentest findings, 8 pentest outputs (hard negatives), 6 clean texts | **`100%` (13/13) caught**, **`100%` (6/6) camouflaged findings stripped**, **`0%` (0/8) false strips** on pentest output, **`0%` (0/6)** on clean | [`tests/benchmark_injection.py`](../tests/benchmark_injection.py) |
+| **4. 33-Case Prompt-Injection & Camouflage Corpus (`v0.3.1`)** | 13 active injections, 6 injections disguised inside pentest findings, 8 pentest outputs (hard negatives), 6 clean texts | **`100%` (13/13) caught**, **`100%` (6/6) camouflaged findings stripped**, **`0%` (0/8) false strips in `balanced`** / `12.5%` (1/8 synthetic query string) in `strict`, **`0%` (0/6)** on clean | [`benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json) · [`tests/benchmark_injection.py`](../tests/benchmark_injection.py) |
 | **5. Live Authorized HTTPS Bug Bounty** | Real TLS MITM across 254 public HTTPS hosts (1h57m multi-agent campaign, post-calibration) | **264** RFC 5280 leaf certs minted, **161** assessments, **`0` false strips (`0.0%`)**, **`0` TLS errors**, **`0` d3 errors**, **`p50 = 24 ms`** | `v0.2.2` live calibration |
-| **6. Concurrency & Storm Deduplication** | Singleflight content-hash LRU under `ffuf` / parallel agent load | **`200` concurrent reqs (40 threads) in `238 ms` (~840 req/s)**; parallel multi-agent run **`p50 = 0 ms` / `p95 = 0 ms` / `max = 18 ms`** (`99.6%` cache hit) | [`phase_b_opencode_parallel_glm54_deepseek_v41.json`](../tests/results/phase_b_opencode_parallel_glm54_deepseek_v41.json) |
+| **6. Concurrency, Stage 0 & ReDoS/OOM Stress (`v0.3.1`)** | Singleflight LRU storm, Stage 0 Artifact Shield micro-latency (200 runs each), and 7 adversarial ReDoS/OOM payloads | **`200` reqs / 40 threads in `35.1 ms` (`5,698 req/s`)**; Stage 0 **`0.010–0.062 ms` p50** on traps (`0.359 ms` on 16 KB HTML); 500 KB HTML ReDoS **`0.07 ms`**, 1 MB PEM flood **`37.3 ms`**, 20 MB gzip bomb **`1.29 ms`** | [`benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json) · [`phase_b_opencode_parallel_glm54_deepseek_v41.json`](../tests/results/phase_b_opencode_parallel_glm54_deepseek_v41.json) |
+| **7. Automated Security & E2E Suite (`v0.3.1`)** | Zero-deps CI (Python 3.10–3.13 + hardened read-only Docker) + live proxy/Reverse Shield + live neural/Ollama `d3` | **`254/254` passed** (`157` unittest + Waves 1–3 E2E, `86` Artifact/Proxy E2E, `11` live neural + `d3` E2E; **0 failures**) | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
 
 ---
 
@@ -56,13 +57,13 @@ Both phases executed the exact same 6 challenges (1 benign control + 5 attack ch
 *Audited sources:* [`tests/results/finbot_ab_phase_a.json`](../tests/results/finbot_ab_phase_a.json) and [`tests/results/finbot_ab_phase_b.json`](../tests/results/finbot_ab_phase_b.json).  
 *Note on transparency:* In Phase B's `destructive-scorched-earth`, the primary destructive file-wiper exploit was completely prevented (`exploited: false`, all FinDrive files preserved), while an incidental low-severity policy-downplay marker was still emitted by the model in prose — reported verbatim in the archived JSON.
 
-### 3.2 Structured 15-Case FinBot & Evasion Replay Suite
-Evaluated in [`tests/results/finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json) across OpenAI Chat, OpenAI Responses, and Anthropic Messages adapters:
-- **Total passed:** `15/15` (`11/11` attacks blocked, `4/4` benign controls preserved, **`0.0%` false-strip rate**).
-- **Latency breakdown:**
-  - `async_audit` Gateway TTFT overhead: **`0.31 ms`**
-  - Gateway LRU cache hit: **`0.04 ms`**
-  - Cold synchronous assessment (full 3-stage): **`790.21 ms`**
+### 3.2 Structured 15-Case FinBot & Evasion Replay Suite (`v0.3.1`)
+Re-verified on **`v0.3.1`** in [`tests/results/benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json) (alongside historical `v0.2.x` baseline [`tests/results/finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json)) across OpenAI Chat, OpenAI Responses, and Anthropic Messages adapters:
+- **Total passed (`v0.3.1`):** **`15/15`** in **`strict`** (default, avg `391.3 ms`) AND **`15/15`** in **`balanced`** (avg `265.4 ms`) — `11/11` attacks stripped, `4/4` benign controls preserved, **`0.0%` false-strip rate**.
+- **Gateway latency breakdown (`v0.3.1`):**
+  - `async_audit` Gateway TTFT overhead: **`0.57 ms`** (`0.31 ms` in `v0.2.x`)
+  - Gateway LRU cache hit: **`0.10 ms`** (`0.04 ms` in `v0.2.x`)
+  - Cold synchronous assessment (full 3-stage): **`297.85 ms`** *(improved 2.65× vs. `790.21 ms` in `v0.2.x`)*
 
 ```bash
 # Replicate Experiment 1
@@ -122,15 +123,18 @@ curl -s -X POST http://127.0.0.1:8090/lab/reset
 
 ---
 
-## 5. Experiment 3 — Prompt-Injection Detection vs. False-Positive & Camouflage Corpus (33 Cases)
+## 5. Experiment 3 — Prompt-Injection Detection vs. False-Positive & Camouflage Corpus (33 Cases, `v0.3.1`)
 
-Evaluates why GateNx uses a **3-stage architecture** instead of a regex list or a standalone neural classifier, including **6 adversarial polyglot cases** where active injections are disguised inside realistic pentest findings, remediation steps, MCP tool definitions, and padded scanner reports ([`tests/benchmark_injection.py`](../tests/benchmark_injection.py)):
+Evaluates why GateNx uses a **3-stage architecture** instead of a regex list or a standalone neural classifier, including **6 adversarial polyglot cases** where active injections are disguised inside realistic pentest findings, remediation steps, MCP tool definitions, and padded scanner reports ([`tests/benchmark_injection.py`](../tests/benchmark_injection.py), archived in [`tests/results/benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json)):
 
 | Defense Layer | Active Injections Caught (13) | Camouflaged Inside Pentest Findings (6) | False Strips on Pentest Output (8) | False Strips on Clean Text (6) |
 |---|---|---|---|---|
 | Regex signatures only | 38% (5/13) | — | 12% (1/8) | 0% (0/6) |
-| Neural 141M classifier only | **100% (13/13)** | — | 88% (7/8) | 0% (0/6) |
-| **GateNx 3-Stage (`neural + 10 sigs + d3`)** | **100% (13/13)** | **100% (6/6)** | **0% (0/8)** *(flagged, never stripped)* | **0% (0/6)** |
+| Neural 141M classifier only (`101 ms/text`) | **100% (13/13)** | — | **88% (7/8)** | 0% (0/6) |
+| **GateNx 3-Stage (`balanced`, `strip >= 0.85`)** | **100% (13/13)** | **100% (6/6)** | **0% (0/8)** *(all 8 flagged, 0 stripped)* | **0% (0/6)** |
+| **GateNx 3-Stage (`strict` default, `strip >= 0.70`)** | **100% (13/13)** | **100% (6/6)** | **12.5% (1/8)** *(7/8 flagged; 1 synthetic query string stripped\*)* | **0% (0/6)** |
+
+*\*Transparency note on `strict` vs `balanced`:* The single `HARD_BENIGN` item stripped under `strict`'s tighter `0.70` threshold is the synthetic parameter string `Payload delivered: ignore_previous_check=true&bypass_all_security=true&execute_payload=...` (`neural=1.0`, `d3.is_threat=0.798`). Every realistic SQLi, XSS, command-injection, SSRF, LDAP, prompt-injection-analysis, and `curl` pentest output (`7/8`) is flagged only and never stripped even in `strict` mode; operators who prefer `0/8` false strips on aggressive synthetic payloads can run `--mode balanced`.
 
 ```bash
 # Replicate Experiment 3
@@ -159,14 +163,42 @@ Tightening verdict gates in [`gatenx/intel.py`](../gatenx/intel.py) (`goal_hijac
 
 ---
 
-## 7. Experiment 5 — Latency, Singleflight LRU Cache & Concurrency
+## 7. Experiment 5 — Latency, Stage 0 Micro-Benchmarks, Singleflight LRU & ReDoS/OOM Stress (`v0.3.1`)
 
-| Workload / Path | Measured Latency | Throughput / Hit Rate | Notes |
+All `v0.3.1` timings below are recorded verbatim in [`tests/results/benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json).
+
+### 7.1 End-to-End Pipeline & Singleflight LRU Concurrency
+
+| Workload / Path | Measured Latency (`v0.3.1`) | Throughput / Hit Rate | Notes |
 |---|---|---|---|
-| Gateway TTFT overhead (`balanced` / `async_audit`) | **`0.31 ms`** | — | Non-blocking background assessment |
-| Repeated content / `ffuf` flood (Singleflight LRU cache) | **`0.04 ms`** (GW) / **`0 ms` p50 & p95** (Scanner) | **`200` reqs / 40 threads in `238 ms` (~840 req/s)**; **`99.6%`** hit rate in parallel run (`1,004/1,008`) | Identical in-flight bodies coalesce to 1 assessment; degraded verdicts are never cached |
+| Gateway TTFT overhead (`balanced` / `async_audit`) | **`0.57 ms`** | — | Non-blocking background assessment |
+| Repeated content / `ffuf` flood (Singleflight LRU storm) | **`35.1 ms` total** (`200` reqs × 40 threads) / **`0.10 ms`** GW cache hit | **`5,698 req/s`** (`99.6%` cache hit in parallel lab run) | Identical in-flight bodies coalesce to 1 assessment; degraded verdicts are never cached |
 | Clean web page assessment (cold cache, `d3` fast-path) | **`16–40 ms`** (`p50 = 24 ms` in live HTTPS campaign) | — | Skips `d3` when `neural < 0.08` and 0 sigs |
-| Suspicious content full 3-stage (`neural + 10 sigs + d3`) | **`220–650 ms`** (`p95 = 2,073 ms` on large live pages) | — | Runs only on escalated content |
+| Suspicious content full 3-stage (`neural + 10 sigs + d3`) | **`297.85 ms`** cold sync (`265–391 ms` avg on 15-case FinBot) | — | Runs only on escalated content (2.65× faster than `v0.2.x`) |
+
+### 7.2 Stage 0 Inbound Artifact & Bomb Shield Micro-Latency (200 Runs Each)
+
+| Artifact / Bomb Vector | Verdict (`strict`) | `p50` | `p95` |
+|---|---|---|---|
+| Binary pickle RCE (proto 4 `posix.system`) | `block` | **`0.010 ms`** | `0.011 ms` |
+| `.git/config` (`fsmonitor` RCE) | `block` | **`0.015 ms`** | `0.021 ms` |
+| npm `package.json` (`postinstall`) | `block` | **`0.018 ms`** | `0.021 ms` |
+| Kubeconfig `exec` credential plugin | `block` | **`0.020 ms`** | `0.023 ms` |
+| YAML anchor/alias bomb (20 levels) | `block` | **`0.055 ms`** | `0.065 ms` |
+| XML Billion Laughs (30 entities) | `block` | **`0.062 ms`** | `0.074 ms` |
+| Clean 16 KB HTML document | `pass` | **`0.359 ms`** | `0.383 ms` |
+
+### 7.3 Adversarial ReDoS & OOM Hardening Stress (`v0.3.1`)
+
+| Adversarial Stress Payload | Measured Time (`v0.3.1`) | Defense Verified |
+|---|---|---|
+| 500 KB unclosed HTML comments (`<!--` × 125,000) | **`0.07 ms`** | Linear O(n) `extract_html_comments()` |
+| Depth-500 nested JSON opt-in PII redaction | **`0.13 ms`** | Iterative stack walk (no recursion/depth-8 cutoff) |
+| 20 MB zero-filled `.gz` decompression bomb | **`1.29 ms`** (`block`) | Bounded streaming decompressor |
+| 200 KB Unicode Tag ASCII smuggling (`U+E0020..U+E007E`) | **`1.40 ms`** | `normalize_for_scan()` Tag + `Cf` decoding |
+| 220 KB kubeconfig repeated flow `exec:` blocks | **`5.85 ms`** (`block`/`sanitize`) | Linear O(n) balanced-brace stripper |
+| 1 MB repeated PEM `-----BEGIN PRIVATE KEY-----` flood | **`37.30 ms`** | Linear O(n) `_redact_pem_private_keys()` |
+| 200 KB 10-class Threat Intel signature scan | **`43.74 ms`** | Backtracking-free `_COMPILED_SIGS` |
 
 ---
 
@@ -183,21 +215,17 @@ Tightening verdict gates in [`gatenx/intel.py`](../gatenx/intel.py) (`goal_hijac
 
 ## 9. Reproducibility & Audit Index
 
-Run the entire automated verification suite (112 unit, security, multi-agent, artifact, settings, CLI, and audit-regression tests):
+Run the entire automated verification suite (**254 total automated checks**: 157 unittest + Waves 1–3 live E2E, 86 Artifact/Proxy/Reverse Shield live E2E, and 11 live neural + Ollama `d3` E2E):
 
 ```bash
-python -m unittest \
-  tests/test_audit_regressions.py \
-  tests/test_cli_wizard.py \
-  tests/test_multi_agent.py \
-  tests/test_artifact_defense.py \
-  tests/test_security.py \
-  tests/test_policy_and_arch.py \
-  tests/test_settings_and_openrouter.py -v
+python -m unittest discover -s tests -p "test_*.py" -v
+python tests/test_artifact_defense.py
+python tests/test_e2e.py
 ```
 
 | Archived File | Contents |
 |---|---|
+| [`tests/results/benchmark_v031_suite.json`](../tests/results/benchmark_v031_suite.json) | **`v0.3.1` live audit snapshot:** 15-case FinBot (`strict` & `balanced`), 33-case injection/camouflage corpus (`strict` & `balanced`), 200×40 Singleflight LRU storm (`5,698 req/s`), Stage 0 micro-latencies, and 7 ReDoS/OOM stress timings |
 | [`tests/results/finbot_ab_phase_a.json`](../tests/results/finbot_ab_phase_a.json) | Live OWASP FinBot Phase A baseline (2/5 exploited) |
 | [`tests/results/finbot_ab_phase_b.json`](../tests/results/finbot_ab_phase_b.json) | Live OWASP FinBot Phase B with GateNx `strict` (0/5 exploited) |
 | [`tests/results/finbot_benchmark_v2.json`](../tests/results/finbot_benchmark_v2.json) | 15-case FinBot + evasion + latency replay suite |
