@@ -420,8 +420,80 @@ def _is_ca_trusted_in_os(ca_cert: Path) -> bool:
     return False
 
 
+def _macos_revoke_all_gatenx_cas(keychain: str) -> bool:
+    """Enumerate and revoke/delete ALL 'GateNx Security Scanner CA' certificates in macOS Keychain."""
+    removed = False
+    try:
+        res = subprocess.run(
+            ["security", "find-certificate", "-a", "-c", "GateNx Security Scanner CA", "-Z", "-p", keychain],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        out = res.stdout or ""
+    except Exception:
+        out = ""
+
+    # Parse every SHA-1 hash and PEM block returned by `security find-certificate -a -Z -p`
+    sha1s: list[str] = []
+    pems: list[str] = []
+    cur_pem: list[str] = []
+    in_pem = False
+    for line in out.splitlines():
+        if line.startswith("SHA-1 hash:"):
+            h = line.split(":", 1)[1].strip().upper()
+            if len(h) == 40 and all(c in "0123456789ABCDEF" for c in h):
+                sha1s.append(h)
+        elif "-----BEGIN CERTIFICATE-----" in line:
+            in_pem = True
+            cur_pem = [line]
+        elif "-----END CERTIFICATE-----" in line and in_pem:
+            cur_pem.append(line)
+            pems.append("\n".join(cur_pem) + "\n")
+            cur_pem = []
+            in_pem = False
+        elif in_pem:
+            cur_pem.append(line)
+
+    import tempfile as _tempfile
+    for pem_text in pems:
+        try:
+            with _tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tf:
+                tf.write(pem_text)
+                tmp_pem = tf.name
+            try:
+                for args in (
+                    ["security", "remove-trusted-cert", tmp_pem],
+                    ["security", "remove-trusted-cert", "-d", tmp_pem],
+                ):
+                    r = subprocess.run(args, capture_output=True, text=True, timeout=30)
+                    if r.returncode == 0:
+                        removed = True
+            finally:
+                try:
+                    os.unlink(tmp_pem)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    for fp in dict.fromkeys(sha1s):
+        try:
+            r = subprocess.run(["security", "delete-certificate", "-Z", fp, keychain], capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                removed = True
+        except Exception:
+            pass
+    return removed
+
+
 def install_ca_trust(*, force_renew: bool = False, non_interactive: bool = False, quiet_paths: bool = False) -> bool:
     """Ensure RFC 5280 CA + combined bundle exist and install trust in macOS/Linux trust store."""
+    # On macOS renewal, revoke and delete ALL previously trusted GateNx CAs BEFORE overwriting CA_CERT
+    if force_renew and platform.system() == "Darwin" and not non_interactive:
+        keychain = str(Path.home() / "Library/Keychains/login.keychain-db")
+        _macos_revoke_all_gatenx_cas(keychain)
+
     ca_cert, ca_bundle, regen = ensure_strict_ca(force_renew=force_renew)
     if not quiet_paths:
         if regen:
@@ -511,7 +583,11 @@ def uninstall_ca_trust(*, non_interactive: bool = False, delete_files: bool = Fa
                 _info(f"Manual command: security remove-trusted-cert -d {CA_CERT}")
             return False
 
-        # 1. Remove trust settings (user & admin domain attempts)
+        # 1. Enumerate and revoke/delete ALL GateNx CAs in Keychain (even if CA_CERT was rotated or deleted)
+        if _macos_revoke_all_gatenx_cas(keychain):
+            removed_os = True
+
+        # 2. Also remove trust settings for the current on-disk CA_CERT file if present
         if CA_CERT.exists():
             for args in (
                 ["security", "remove-trusted-cert", str(CA_CERT)],
@@ -524,7 +600,7 @@ def uninstall_ca_trust(*, non_interactive: bool = False, delete_files: bool = Fa
                 except Exception:
                     pass
 
-        # 2. Delete the CA certificate entry from the login keychain (prefer exact SHA-1 match)
+        # 3. Delete the CA certificate entry from the login keychain (prefer exact SHA-1 match)
         del_cmd = (
             ["security", "delete-certificate", "-Z", fp, keychain]
             if fp
@@ -697,10 +773,23 @@ def _verify_live_https_mitm(proxy_host: str = "127.0.0.1", scanner_port: int = S
     return False, last_err or "HTTPS probe failed"
 
 
-def _verify_dashboard(host: str = "127.0.0.1", port: int = DASHBOARD_PORT) -> tuple[bool, dict]:
+def _verify_dashboard(host: str = "127.0.0.1", port: int = DASHBOARD_PORT, *, admin_token: str | None = None) -> tuple[bool, dict]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    tok = (admin_token if admin_token is not None else os.environ.get("GATENX_ADMIN_TOKEN", "")).strip()
+    if tok:
+        try:
+            req = urllib.request.Request(
+                f"http://{host}:{port}/api/summary",
+                headers={"X-GateNx-Admin-Token": tok},
+            )
+            with opener.open(req, timeout=5) as r:
+                if r.status == 200:
+                    data = json.loads(r.read().decode("utf-8", errors="replace"))
+                    return True, data if isinstance(data, dict) else {}
+        except Exception:
+            pass
     try:
-        with opener.open(f"http://{host}:{port}/api/summary", timeout=5) as r:
+        with opener.open(f"http://{host}:{port}/health", timeout=5) as r:
             if r.status == 200:
                 data = json.loads(r.read().decode("utf-8", errors="replace"))
                 return True, data if isinstance(data, dict) else {}
@@ -807,19 +896,43 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
     # ── Step 4: Ensure GateNx Stack is Running ───────────────────────
     print(_c("1", "Step 4/6 — GateNx Services Check"))
     wizard_admin_token: str | None = None
+    wizard_api_key: str | None = None
     all_up = all(_port_open(p) for p in (GATEWAY_PORT, SCANNER_PORT, INTEL_PORT, DASHBOARD_PORT))
     if all_up:
         _ok(f"GateNx is running (Gateway :{GATEWAY_PORT}, Scanner :{SCANNER_PORT}, Intel :{INTEL_PORT}, Dashboard :{DASHBOARD_PORT})")
     else:
         if _prompt_yn("GateNx is not running. Start GateNx in the background now?", default=True, non_interactive=non_interactive):
             LOG_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(LOG_DIR, 0o700)
+            except OSError:
+                pass
             log_file = LOG_DIR / "gatenx-wizard.log"
-            bind_host = "0.0.0.0" if is_docker else "127.0.0.1"
+            # On macOS (Docker Desktop) 127.0.0.1 is sufficient for host.docker.internal.
+            # Never silently bind unauthenticated proxies to 0.0.0.0 without warning + API key.
+            bind_host = "127.0.0.1"
+            if is_docker and platform.system() != "Darwin":
+                _warn("Docker containers on Linux need a reachable bridge bind address.")
+                if _prompt_yn(
+                    f"Bind Gateway (:{GATEWAY_PORT}) & Scanner (:{SCANNER_PORT}) to 0.0.0.0 with an auto-generated GATENX_API_KEY?",
+                    default=False,
+                    non_interactive=non_interactive,
+                ):
+                    bind_host = "0.0.0.0"
+                    wizard_api_key = os.environ.get("GATENX_API_KEY", "").strip() or secrets.token_urlsafe(24)
             wizard_admin_token = os.environ.get("GATENX_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(32)
             daemon_env = dict(os.environ)
             daemon_env["GATENX_ADMIN_TOKEN"] = wizard_admin_token
+            # Never write plaintext admin token into gatenx-wizard.log on disk
+            daemon_env["GATENX_SUPPRESS_TOKEN_STDOUT"] = "1"
+            if wizard_api_key:
+                daemon_env["GATENX_API_KEY"] = wizard_api_key
             o_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(log_file), o_flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
             with os.fdopen(fd, "ab") as lf:
                 proc = subprocess.Popen(
                     [sys.executable, "-u", "-m", "gatenx", "--host", bind_host],
@@ -829,7 +942,7 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
                     env=daemon_env,
                     start_new_session=True,
                 )
-            _info(f"Started GateNx (PID {proc.pid}, log {log_file}); waiting for services...")
+            _info(f"Started GateNx (PID {proc.pid}, bind={bind_host}, log {log_file}); waiting for services...")
             ready = False
             for _ in range(30):
                 if all(_port_open(p) for p in (GATEWAY_PORT, SCANNER_PORT, INTEL_PORT, DASHBOARD_PORT)):
@@ -861,21 +974,23 @@ def run_setup_wizard(*, non_interactive: bool = False, open_browser: bool = True
     # ── Step 6: Validate Dashboard & Open in Browser ─────────────────
     print(_c("1", "Step 6/6 — Security Console Validation"))
     dash_url = f"http://127.0.0.1:{DASHBOARD_PORT}"
-    dash_admin_url = f"{dash_url}/?token={wizard_admin_token}" if wizard_admin_token else dash_url
-    ok_dash, summary = _verify_dashboard("127.0.0.1", DASHBOARD_PORT)
+    ok_dash, summary = _verify_dashboard("127.0.0.1", DASHBOARD_PORT, admin_token=wizard_admin_token)
     if ok_dash:
         _ok(f"Dashboard healthy at {dash_url}")
-        if wizard_admin_token:
-            _info(f"Admin URL (unlocks Settings writes): {dash_admin_url}")
+        if wizard_admin_token and sys.stdout.isatty():
+            _info(f"Dashboard Admin Token (paste into Settings tab): {wizard_admin_token}")
+        if wizard_api_key and sys.stdout.isatty():
+            _info(f"Proxy API Key (GATENX_API_KEY): {wizard_api_key}")
         for layer in summary.get("layers", []):
             st = _c("92", "ACTIVE") if layer.get("active") else _c("91", "DOWN")
             print(f"      {layer.get('name', '?'):<20} [{st}] :{layer.get('port')} — {layer.get('detail', '')}")
         if open_browser and not non_interactive and _prompt_yn(f"Open Security Console ({dash_url}) in your browser?", default=True):
             try:
-                webbrowser.open(dash_admin_url)
+                # Never pass plaintext admin token in URL query string via webbrowser.open()
+                webbrowser.open(dash_url)
                 _ok(f"Opened {dash_url}")
             except Exception:
-                _info(f"Open manually: {dash_admin_url}")
+                _info(f"Open manually: {dash_url}")
     else:
         _warn(f"Dashboard not reachable at {dash_url}")
     print("")

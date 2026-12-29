@@ -21,6 +21,7 @@ import os
 import secrets
 import signal
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -41,9 +42,15 @@ from gatenx.config import (
     SCANNER_LOG,
     SCANNER_PORT,
     HardenedHTTPServer,
+    append_jsonl,
+    is_allowed_loopback_origin,
+    is_loopback_host_header,
+    is_loopback_ip,
     parse_content_length,
+    read_body_with_deadline,
     tail_jsonl,
 )
+from gatenx.guardrails import RateLimiter
 from gatenx.settings import (
     SETTINGS_PATH,
     apply_settings_to_runtime,
@@ -63,11 +70,42 @@ HOST = DASHBOARD_HOST
 PORT = DASHBOARD_PORT
 ALLOW_REMOTE = os.environ.get("DASHBOARD_ALLOW_REMOTE", "0").lower() in ("1", "true", "yes")
 TRUST_DOCKER_BRIDGE = os.environ.get("DASHBOARD_DOCKER_PORT_BIND", "0").lower() in ("1", "true", "yes")
+TRUSTED_IPS_RAW = os.environ.get("DASHBOARD_TRUSTED_IPS", "").strip()
 READ_ONLY = os.environ.get("GATENX_DASHBOARD_READONLY", "0").lower() in ("1", "true", "yes")
-# In-memory admin token required for state-changing POST /api/settings requests.
+_MIN_ADMIN_TOKEN_LEN = 32
+
+
+def _init_admin_token() -> str:
+    env_tok = os.environ.get("GATENX_ADMIN_TOKEN", "").strip()
+    if env_tok:
+        if len(env_tok) < _MIN_ADMIN_TOKEN_LEN:
+            print(
+                f"[gatenx] WARNING: GATENX_ADMIN_TOKEN is shorter than {_MIN_ADMIN_TOKEN_LEN} chars; "
+                "generating a strong random in-memory admin token instead.",
+                file=sys.stderr,
+            )
+            return secrets.token_urlsafe(32)
+        return env_tok
+    return secrets.token_urlsafe(32)
+
+
+# In-memory admin token required for Dashboard API reads & state-changing writes.
 # Never written to disk and never embedded in GET / HTML so a protected local agent
-# cannot curl /api/settings (or scrape GET /) to disable its own security gateway.
-ADMIN_TOKEN = os.environ.get("GATENX_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(32)
+# cannot curl /api/settings or /api/summary to disable or exfiltrate its own gateway.
+ADMIN_TOKEN = _init_admin_token()
+_ADMIN_FAIL_LIMITER = RateLimiter()
+_ADMIN_MAX_FAILS_PER_IP = 10
+_ADMIN_MAX_FAILS_GLOBAL = 30
+_COLLECT_CACHE_LOCK = threading.Lock()
+_COLLECT_CACHE_TTL = float(os.environ.get("GATENX_DASH_CACHE_TTL", "1.5"))
+_collect_cache: tuple[float, tuple, dict] | None = None
+_MAX_TRACKED_AGENTS = 200
+
+
+def clear_collect_cache() -> None:
+    global _collect_cache
+    with _COLLECT_CACHE_LOCK:
+        _collect_cache = None
 
 
 def get_admin_token() -> str:
@@ -90,35 +128,23 @@ def check_admin_token(headers) -> bool:
     return any(hmac.compare_digest(c, expected) for c in candidates if c)
 
 
-def is_allowed_dashboard_host(host_header: str) -> bool:
-    """Validate HTTP Host header to block DNS Rebinding attacks against localhost."""
-    if ALLOW_REMOTE:
-        return True
-    if not host_header:
-        return False
-    raw = host_header.strip().lower()
-    # Handle IPv6 literal [::1]:9098 or hostname:port
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end == -1:
-            return False
-        hostname = raw[1:end]
-    else:
-        hostname = raw.split(":", 1)[0]
-    return hostname in ("127.0.0.1", "localhost", "::1")
+def is_allowed_dashboard_host(host_header: str, *, client_ip: str = "") -> bool:
+    """Validate HTTP Host header to block DNS Rebinding attacks against localhost.
+
+    Loopback clients ALWAYS require a loopback Host header even when ALLOW_REMOTE=1.
+    """
+    if ALLOW_REMOTE and client_ip and not _is_loopback_client(client_ip):
+        return bool(host_header and "\r" not in host_header and "\n" not in host_header)
+    if ALLOW_REMOTE and not client_ip:
+        return is_loopback_host_header(host_header)
+    return is_loopback_host_header(host_header)
 
 
-def is_allowed_dashboard_origin(origin_header: str) -> bool:
-    """Validate Origin header on state-changing POST requests (blocks cross-origin & DNS rebinding)."""
-    if ALLOW_REMOTE or not origin_header:
+def is_allowed_dashboard_origin(origin_header: str, sec_fetch_site: str = "") -> bool:
+    """Validate Origin / Sec-Fetch-Site headers (blocks cross-origin & DNS rebinding)."""
+    if ALLOW_REMOTE and not sec_fetch_site:
         return True
-    try:
-        parsed = urllib.parse.urlparse(origin_header.strip())
-    except Exception:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+    return is_allowed_loopback_origin(origin_header, sec_fetch_site)
 
 
 def _csv_safe(val: object) -> str:
@@ -130,12 +156,74 @@ def _csv_safe(val: object) -> str:
     return s
 
 
+def _get_docker_gateway_ips() -> set[str]:
+    """Read the container's default route gateway IP(s) from Linux `/proc/net/route`.
+
+    Restricts `DASHBOARD_DOCKER_PORT_BIND=1` strictly to the Docker host bridge gateway
+    instead of allowing every sibling container across RFC 1918 / 169.254.0.0/16.
+    """
+    gateways: set[str] = set()
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) < 4:
+                    continue
+                dest, gw_hex, flags_hex = parts[1], parts[2], parts[3]
+                if dest != "00000000":
+                    continue
+                try:
+                    flags = int(flags_hex, 16)
+                    if not (flags & 0x2):  # RTF_GATEWAY
+                        continue
+                    gw_bytes = bytes.fromhex(gw_hex)
+                    if len(gw_bytes) == 4:
+                        # /proc/net/route stores IPv4 in host byte order (little-endian on x86_64/arm64)
+                        gw_ip = socket.inet_ntoa(gw_bytes[::-1])
+                        ip_obj = ipaddress.ip_address(gw_ip)
+                        if not ip_obj.is_link_local and not ip_obj.is_unspecified:
+                            gateways.add(str(ip_obj))
+                except (ValueError, OSError):
+                    continue
+    except OSError:
+        pass
+    return gateways
+
+
+def _parse_trusted_networks(raw: str) -> list:
+    nets = []
+    for tok in (raw or "").split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(t, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_loopback_client(client_ip: str) -> bool:
+    if not client_ip:
+        return False
+    raw = client_ip.strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
 def is_allowed_dashboard_client(client_ip: str) -> bool:
     """Strictly restrict Dashboard access to localhost loopback by default.
 
     - Default (`DASHBOARD_ALLOW_REMOTE=0`): only `127.0.0.1` / `::1` allowed.
+    - Explicitly rejects link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`).
     - Inside Docker when host port is bound to `127.0.0.1:9098:9098` (`DASHBOARD_DOCKER_PORT_BIND=1`):
-      also permits local container bridge gateway IPs (RFC 1918 / Docker Desktop bridge).
+      permits ONLY the container's default bridge gateway IP (from `/proc/net/route`) or
+      explicitly configured `DASHBOARD_TRUSTED_IPS` — never arbitrary RFC 1918 peer containers.
     """
     if ALLOW_REMOTE:
         return True
@@ -150,8 +238,13 @@ def is_allowed_dashboard_client(client_ip: str) -> bool:
         return False
     if ip.is_loopback:
         return True
-    if TRUST_DOCKER_BRIDGE and ip.is_private:
-        return True
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    for net in _parse_trusted_networks(TRUSTED_IPS_RAW):
+        if ip in net:
+            return True
+    if TRUST_DOCKER_BRIDGE:
+        return str(ip) in _get_docker_gateway_ips()
     return False
 
 _parsed_ollama = urllib.parse.urlparse(OLLAMA_URL)
@@ -239,26 +332,55 @@ def _event_corr(e: dict) -> dict[str, str]:
     }
 
 
-def collect_events(limit: int = 1000) -> list[dict]:
+def collect_events(
+    limit: int = 1000,
+    *,
+    layer_filter: str = "ALL",
+    sev_filter: str = "ALL",
+    agent_filter: str = "ALL",
+    q_filter: str = "",
+) -> list[dict]:
     """Collect unified forensic security events across Gateway, Scanner, and Intel logs.
 
-    Streams up to 16 MB per log so noisy `clean`/`pass` floods (e.g. ffuf 404 scans) never
-    evict `artifact_blocked`, `artifact_sanitized`, `stripped`, or `injection` events.
+    Each layer uses its own bounded deque before merging and timestamp-sorting so noisy
+    Intel or Scanner events can NEVER silently evict Gateway/Scanner alerts, and optional
+    export filters are applied BEFORE slicing to `limit`.
     """
-    sec_out: deque[dict] = deque(maxlen=max(limit, 200))
-    pass_out: deque[dict] = deque(maxlen=min(max(limit, 60), 250))
+    sec_out: list[dict] = []
+    pass_out: list[dict] = []
+
+    def _matches(rec: dict) -> bool:
+        if layer_filter != "ALL" and rec.get("layer") != layer_filter:
+            return False
+        if agent_filter != "ALL":
+            ev_agent = rec.get("agent_id") or (rec.get("detail") or {}).get("agent_id") or ""
+            if ev_agent != agent_filter:
+                return False
+        sev = str(rec.get("sev", "")).upper()
+        if sev_filter == "HIGH" and sev not in ("CRITICAL", "HIGH", "STRIP"):
+            return False
+        if sev_filter == "FLAG" and sev not in ("FLAG", "MED"):
+            return False
+        if sev_filter == "PASS" and sev not in ("PASS", "CLEAN"):
+            return False
+        if q_filter:
+            blob = json.dumps(rec, ensure_ascii=False).lower()
+            if q_filter not in blob:
+                return False
+        return True
 
     gw_sec: deque[dict] = deque(maxlen=limit)
-    for e in _iter_recent_jsonl(LOGS["gateway"]):
-        if e.get("type") in ("response_alert", "enforced_strip", "injection_hit", "assessment", "pii_redacted", "rate_limited"):
-            gw_sec.append(e)
+    if layer_filter in ("ALL", "Gateway"):
+        for e in _iter_recent_jsonl(LOGS["gateway"]):
+            if e.get("type") in ("response_alert", "enforced_strip", "injection_hit", "assessment", "pii_redacted", "rate_limited", "dashboard_auth_failed"):
+                gw_sec.append(e)
 
     for e in gw_sec:
         et = e.get("type")
         corr = _event_corr(e)
         if et == "response_alert":
             for a in e.get("alerts", []):
-                sec_out.append({
+                rec = {
                     "ts": str(e.get("ts", "")),
                     "layer": "Gateway",
                     "type": "RESPONSE_ALERT",
@@ -266,9 +388,11 @@ def collect_events(limit: int = 1000) -> list[dict]:
                     "what": f"[{a.get('alert', 'alert')}] {str(a.get('snippet', ''))[:100]}",
                     **corr,
                     "detail": {"model": e.get("model"), "protocol": e.get("protocol"), **{k: v for k, v in corr.items() if v}, **a},
-                })
+                }
+                if _matches(rec):
+                    sec_out.append(rec)
         elif et == "enforced_strip":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Gateway",
                 "type": "ENFORCED_STRIP",
@@ -276,11 +400,13 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"Neutralized ({e.get('threats', 'injection')}) · tool={e.get('tool_name') or e.get('role') or '?'} · neural={e.get('neural_score', '?')}",
                 **corr,
                 "detail": e,
-            })
+            }
+            if _matches(rec):
+                sec_out.append(rec)
         elif et == "injection_hit":
             for h in e.get("hits", []):
                 sev = "HIGH" if h.get("source") == "assistant_echo" else "FLAG"
-                sec_out.append({
+                rec = {
                     "ts": str(e.get("ts", "")),
                     "layer": "Gateway",
                     "type": "INJECTION",
@@ -296,11 +422,13 @@ def collect_events(limit: int = 1000) -> list[dict]:
                         **{k: v for k, v in corr.items() if v},
                         **h,
                     },
-                })
+                }
+                if _matches(rec):
+                    sec_out.append(rec)
         elif et == "assessment":
             act = str(e.get("action", "pass")).upper()
             if act in ("STRIP", "FLAG"):
-                sec_out.append({
+                rec = {
                     "ts": str(e.get("ts", "")),
                     "layer": "Gateway",
                     "type": "GW_ASSESS",
@@ -308,9 +436,11 @@ def collect_events(limit: int = 1000) -> list[dict]:
                     "what": f"[{e.get('protocol', 'chat')}] {', '.join(e.get('threat_types', []) or ['neural'])} · neural={e.get('neural_score', '?')} · {e.get('elapsed_ms', '?')}ms",
                     **corr,
                     "detail": e,
-                })
+                }
+                if _matches(rec):
+                    sec_out.append(rec)
         elif et == "pii_redacted":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Gateway",
                 "type": "PII_REDACTED",
@@ -318,9 +448,11 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"Masked PII/secrets: {e.get('counts', {})}",
                 **corr,
                 "detail": e,
-            })
+            }
+            if _matches(rec):
+                sec_out.append(rec)
         elif et == "rate_limited":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Gateway",
                 "type": "RATE_LIMITED",
@@ -328,18 +460,34 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"429 rate limit ({e.get('rpm')} rpm) for model={e.get('model', '?')}",
                 **corr,
                 "detail": e,
-            })
+            }
+            if _matches(rec):
+                sec_out.append(rec)
+        elif et == "dashboard_auth_failed":
+            rec = {
+                "ts": str(e.get("ts", "")),
+                "layer": "Gateway",
+                "type": "AUTH_FAILED",
+                "sev": "HIGH",
+                "what": f"Dashboard admin auth failed from {e.get('client_ip', '?')} on {e.get('path', '?')}",
+                **corr,
+                "detail": e,
+            }
+            if _matches(rec):
+                sec_out.append(rec)
 
     scan_sec: deque[dict] = deque(maxlen=limit)
-    for e in _iter_recent_jsonl(LOGS["scanner"]):
-        if e.get("type") in ("artifact_blocked", "artifact_sanitized", "artifact_flagged", "stripped", "flagged", "ssrf_blocked", "tarpit_timeout"):
-            scan_sec.append(e)
+    if layer_filter in ("ALL", "Scanner"):
+        for e in _iter_recent_jsonl(LOGS["scanner"]):
+            if e.get("type") in ("artifact_blocked", "artifact_sanitized", "artifact_flagged", "stripped", "flagged", "ssrf_blocked", "tarpit_timeout"):
+                scan_sec.append(e)
 
     for e in scan_sec:
         et = e.get("type")
         corr = _event_corr(e)
+        rec = None
         if et == "artifact_blocked":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "ARTIFACT_BLOCKED",
@@ -347,9 +495,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:90]} · {', '.join(e.get('vectors', []) or ['artifact'])}",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "artifact_sanitized":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "ARTIFACT_SANITIZED",
@@ -357,9 +505,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:90]} · {', '.join(e.get('vectors', []) or ['artifact'])}",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "artifact_flagged":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "ARTIFACT_FLAGGED",
@@ -367,9 +515,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:90]} · {', '.join(e.get('vectors', []) or ['artifact'])}",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "tarpit_timeout":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "TARPIT_ABORTED",
@@ -377,9 +525,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:80]} · slow-drip aborted after {e.get('elapsed_s', '?')}s ({e.get('bytes_read', 0)}B)",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "stripped":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "STRIPPED",
@@ -387,9 +535,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:90]} · score={e.get('score', '?')}",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "flagged":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "FLAGGED",
@@ -397,9 +545,9 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": f"{str(e.get('url', '?'))[:90]} · score={e.get('score', '?')}",
                 **corr,
                 "detail": e,
-            })
+            }
         elif et == "ssrf_blocked":
-            sec_out.append({
+            rec = {
                 "ts": str(e.get("ts", "")),
                 "layer": "Scanner",
                 "type": "SSRF_BLOCKED",
@@ -407,18 +555,21 @@ def collect_events(limit: int = 1000) -> list[dict]:
                 "what": str(e.get("url") or e.get("host") or "?")[:100],
                 **corr,
                 "detail": e,
-            })
+            }
+        if rec is not None and _matches(rec):
+            sec_out.append(rec)
 
     intel_sec: deque[dict] = deque(maxlen=limit)
     intel_pass: deque[dict] = deque(maxlen=min(max(limit, 60), 250))
-    for e in _iter_recent_jsonl(LOGS["intel"]):
-        if e.get("type") != "assess":
-            continue
-        act = str(e.get("action", "pass")).upper()
-        if act in ("STRIP", "FLAG"):
-            intel_sec.append(e)
-        else:
-            intel_pass.append(e)
+    if layer_filter in ("ALL", "Intel"):
+        for e in _iter_recent_jsonl(LOGS["intel"]):
+            if e.get("type") != "assess":
+                continue
+            act = str(e.get("action", "pass")).upper()
+            if act in ("STRIP", "FLAG"):
+                intel_sec.append(e)
+            else:
+                intel_pass.append(e)
 
     for e in list(intel_sec) + list(intel_pass):
         act = str(e.get("action", "pass")).upper()
@@ -438,6 +589,8 @@ def collect_events(limit: int = 1000) -> list[dict]:
             **corr,
             "detail": e,
         }
+        if not _matches(rec):
+            continue
         if act in ("STRIP", "FLAG"):
             sec_out.append(rec)
         else:
@@ -497,7 +650,28 @@ def _events_to_csv(events: list[dict]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def _logs_fingerprint() -> tuple:
+    fp = []
+    for k in ("gateway", "scanner", "intel"):
+        p = LOGS[k]
+        try:
+            st = p.stat()
+            fp.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            fp.append((str(p), 0, 0))
+    return tuple(fp)
+
+
 def collect() -> dict:
+    global _collect_cache
+    fp = _logs_fingerprint()
+    now_mono = time.monotonic()
+    with _COLLECT_CACHE_LOCK:
+        if _collect_cache is not None:
+            c_ts, c_fp, c_data = _collect_cache
+            if c_fp == fp and (now_mono - c_ts) < _COLLECT_CACHE_TTL:
+                return c_data
+
     today = time.strftime("%Y-%m-%d")
 
     # Live health probes (resolve Ollama host/port dynamically so Settings hot-reload takes effect)
@@ -517,8 +691,7 @@ def collect() -> dict:
         pass
     ollama_active = port_open(eff_ollama_port, host=eff_ollama_host)
 
-    # Stream full bounded windows (up to 16 MB/log) so high-volume clean scans never drop
-    # today's artifact_blocked / artifact_sanitized / stripped counters.
+    # Stream full bounded windows (up to 16 MB/log) with bounded agent cardinality
     gw_reqs_today = 0
     gw_hits_total = 0
     gw_hits_today = 0
@@ -528,6 +701,14 @@ def collect() -> dict:
     gw_resp_alerts_total = 0
     protocols: dict[str, int] = {}
     agents: dict[str, int] = {}
+
+    def _bump_agent(aid: str) -> None:
+        if not aid:
+            return
+        if aid in agents or len(agents) < _MAX_TRACKED_AGENTS:
+            agents[aid] = agents.get(aid, 0) + 1
+        else:
+            agents["_other"] = agents.get("_other", 0) + 1
 
     verdicts_today = {"strip": 0, "flag": 0, "pass": 0}
     verdicts_all = {"strip": 0, "flag": 0, "pass": 0}
@@ -545,8 +726,7 @@ def collect() -> dict:
             gw_reqs_today += 1
             proto = str(e.get("protocol") or "openai_chat")
             protocols[proto] = protocols.get(proto, 0) + 1
-            if aid:
-                agents[aid] = agents.get(aid, 0) + 1
+            _bump_agent(aid)
         elif et == "injection_hit":
             gw_hits_total += 1
             if is_today:
@@ -596,9 +776,7 @@ def collect() -> dict:
             ms = e.get("elapsed_ms")
             if isinstance(ms, (int, float)) and ms >= 0:
                 latencies_recent.append(float(ms))
-            aid = str(e.get("agent_id") or "").strip()
-            if aid:
-                agents[aid] = agents.get(aid, 0) + 1
+            _bump_agent(str(e.get("agent_id") or "").strip())
 
     scans_today = 0
     scan_stripped_today = 0
@@ -625,9 +803,7 @@ def collect() -> dict:
             scan_art_sanitized_today += 1
         elif et == "artifact_flagged":
             scan_art_flagged_today += 1
-        aid = str(e.get("agent_id") or "").strip()
-        if aid:
-            agents[aid] = agents.get(aid, 0) + 1
+        _bump_agent(str(e.get("agent_id") or "").strip())
 
     total_assessments = gw_assess_today + intel_today
     verdicts = verdicts_today if assess_total_today > 0 else verdicts_all
@@ -703,7 +879,7 @@ def collect() -> dict:
         + scan_ssrf_today
     )
 
-    return {
+    snapshot = {
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
         "warnings": warnings,
         "layers": layers,
@@ -738,6 +914,9 @@ def collect() -> dict:
         },
         "recent": recent,
     }
+    with _COLLECT_CACHE_LOCK:
+        _collect_cache = (time.monotonic(), fp, snapshot)
+    return snapshot
 
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -1144,7 +1323,14 @@ function renderAll(d){
 async function tick(force=false){
  if(paused && !force) return;
  try{
-   const d=await(await fetch('/api/summary')).json();
+   const tok=getAdminToken();
+   const opts=tok?{headers:{'X-GateNx-Admin-Token':tok}}:{};
+   const res=await fetch('/api/summary',opts);
+   const d=await res.json();
+   if(!res.ok){
+     document.getElementById('warnings').innerHTML=`<div class="warn">${esc(d.error||'Auth required')}</div>`;
+     return;
+   }
    renderAll(d);
  }catch(e){
    document.getElementById('warnings').innerHTML=`<div class="warn">Dashboard fetch error: ${esc(e)}</div>`;
@@ -1225,10 +1411,15 @@ function updateAdminAuthHint(){
 (function captureUrlToken(){
  try{
    const u=new URL(window.location.href);
-   const t=(u.searchParams.get('token')||'').trim();
+   let t='';
+   if(u.hash && u.hash.includes('token=')){
+     const hp=new URLSearchParams(u.hash.slice(1));
+     t=(hp.get('token')||'').trim();
+     hp.delete('token');
+     u.hash=hp.toString()?('#'+hp.toString()):'';
+   }
    if(t){
      sessionStorage.setItem('gatenx_admin_token',t);
-     u.searchParams.delete('token');
      window.history.replaceState({},'',u.pathname+(u.search||'')+(u.hash||''));
    }
  }catch(e){}
@@ -1236,7 +1427,14 @@ function updateAdminAuthHint(){
 
 async function loadSettings(){
  try{
-   const resp=await(await fetch('/api/settings')).json();
+   const tok=getAdminToken();
+   const opts=tok?{headers:{'X-GateNx-Admin-Token':tok}}:{};
+   const res=await fetch('/api/settings',opts);
+   const resp=await res.json();
+   if(!res.ok){
+     document.getElementById('settingsStatus').innerHTML=`<div class="warn">${esc(resp.error||'Admin token required')}</div>`;
+     return;
+   }
    populateSettings(resp);
    updateAdminAuthHint();
  }catch(e){
@@ -1508,8 +1706,30 @@ function buildExportUrl(fmt){
  if(query) p.set('q',query);
  return '/api/export?'+p.toString();
 }
-document.getElementById('exportJsonBtn').addEventListener('click',()=>{ window.location.href=buildExportUrl('json'); });
-document.getElementById('exportCsvBtn').addEventListener('click',()=>{ window.location.href=buildExportUrl('csv'); });
+async function downloadExport(fmt){
+ const tok=getAdminToken();
+ const opts=tok?{headers:{'X-GateNx-Admin-Token':tok}}:{};
+ try{
+   const res=await fetch(buildExportUrl(fmt),opts);
+   if(!res.ok){
+     const err=await res.json().catch(()=>({error:'Export failed'}));
+     document.getElementById('warnings').innerHTML=`<div class="warn">${esc(err.error||'Admin token required for export')}</div>`;
+     return;
+   }
+   const blob=await res.blob();
+   const a=document.createElement('a');
+   a.href=URL.createObjectURL(blob);
+   a.download='gatenx-events.'+(fmt==='csv'?'csv':'json');
+   document.body.appendChild(a);
+   a.click();
+   a.remove();
+   setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+ }catch(e){
+   document.getElementById('warnings').innerHTML=`<div class="warn">Export error: ${esc(e)}</div>`;
+ }
+}
+document.getElementById('exportJsonBtn').addEventListener('click',()=>downloadExport('json'));
+document.getElementById('exportCsvBtn').addEventListener('click',()=>downloadExport('csv'));
 
 document.getElementById('saveSettingsBtn').addEventListener('click',saveSettings);
 const PRESET_UI={
@@ -1585,9 +1805,15 @@ def _settings_meta() -> dict:
     try:
         from gatenx import intel as _intel_mod
 
+        # Single /api/tags probe to avoid duplicate network calls per /api/settings request
         models = _intel_mod.list_ollama_models(timeout=1.0)
         ollama_d3 = [m for m in models if "d3" in m.lower()]
-        detected_d3 = _intel_mod.detect_d3_model(timeout=1.0)
+        pref = (_intel_mod.D3_MODEL or "").strip()
+        if pref and (pref in models or f"{pref}:latest" in models):
+            detected_d3 = pref if pref in models else f"{pref}:latest"
+        elif ollama_d3:
+            ollama_d3_sorted = sorted(ollama_d3, key=lambda n: (0 if n.lower() == "d3:2b" else (1 if ":2b" in n.lower() else 2), len(n), n.lower()))
+            detected_d3 = ollama_d3_sorted[0]
     except Exception:
         pass
     return {
@@ -1605,11 +1831,15 @@ def _settings_meta() -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send_json(self, code: int, obj: dict) -> None:
+    def _send_json(self, code: int, obj: dict, *, retry_after: int | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1620,24 +1850,63 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Dashboard is restricted to localhost only"})
             return False
         host_hdr = self.headers.get("Host", "")
-        if not is_allowed_dashboard_host(host_hdr):
+        if not is_allowed_dashboard_host(host_hdr, client_ip=client_ip):
             self._send_json(403, {"ok": False, "error": "Invalid Host header (DNS rebinding blocked)"})
             return False
         if check_origin:
             origin_hdr = self.headers.get("Origin", "")
-            if origin_hdr and not is_allowed_dashboard_origin(origin_hdr):
+            sec_fetch = self.headers.get("Sec-Fetch-Site", "")
+            if (origin_hdr or sec_fetch) and not is_allowed_dashboard_origin(origin_hdr, sec_fetch):
                 self._send_json(403, {"ok": False, "error": "Cross-origin request blocked"})
                 return False
         return True
 
+    def _require_admin_token(self) -> bool:
+        """Require ADMIN_TOKEN on ALL sensitive Dashboard read & write APIs (loopback and remote)
+        with per-IP and global brute-force throttling + forensic JSONL failure alerts."""
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        if check_admin_token(self.headers):
+            return True
+        ok_ip, retry_ip = _ADMIN_FAIL_LIMITER.check(f"ip:{client_ip}", _ADMIN_MAX_FAILS_PER_IP)
+        ok_glob, retry_glob = _ADMIN_FAIL_LIMITER.check("__global__", _ADMIN_MAX_FAILS_GLOBAL)
+        try:
+            append_jsonl(LOGS["gateway"], {
+                "type": "dashboard_auth_failed",
+                "client_ip": client_ip,
+                "path": self.path.split("?", 1)[0][:120],
+                "method": getattr(self, "command", "GET"),
+            })
+        except Exception:
+            pass
+        if not ok_ip or not ok_glob:
+            self._send_json(
+                429,
+                {"ok": False, "error": "Too many failed admin authentication attempts"},
+                retry_after=max(retry_ip, retry_glob),
+            )
+            return False
+        self._send_json(
+            401,
+            {
+                "ok": False,
+                "error": "Unauthorized: missing or invalid X-GateNx-Admin-Token (see GateNx startup terminal)",
+            },
+        )
+        return False
+
     def do_GET(self):
-        if not self._check_localhost_only():
+        is_api = self.path.startswith("/api/")
+        if not self._check_localhost_only(check_origin=is_api):
             return
         if self.path == "/health":
             self._send_json(200, {"ok": True, "port": PORT})
         elif self.path.startswith("/api/summary"):
+            if not self._require_admin_token():
+                return
             self._send_json(200, collect())
         elif self.path.startswith("/api/settings"):
+            if not self._require_admin_token():
+                return
             cur = load_saved_settings()
             self._send_json(200, {
                 "ok": True,
@@ -1645,6 +1914,8 @@ class Handler(BaseHTTPRequestHandler):
                 "meta": _settings_meta(),
             })
         elif self.path.startswith("/api/export"):
+            if not self._require_admin_token():
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             fmt = (qs.get("format", ["json"])[0] or "json").lower()
@@ -1653,27 +1924,13 @@ class Handler(BaseHTTPRequestHandler):
             agent_f = (qs.get("agent", ["ALL"])[0] or "ALL").strip()
             q_f = (qs.get("q", [""])[0] or "").strip().lower()
 
-            events = collect_events(limit=1000)
-            filtered: list[dict] = []
-            for ev in events:
-                if layer_f != "ALL" and ev.get("layer") != layer_f:
-                    continue
-                if agent_f != "ALL":
-                    ev_agent = ev.get("agent_id") or (ev.get("detail") or {}).get("agent_id") or ""
-                    if ev_agent != agent_f:
-                        continue
-                sev = str(ev.get("sev", "")).upper()
-                if sev_f == "HIGH" and sev not in ("CRITICAL", "HIGH", "STRIP"):
-                    continue
-                if sev_f == "FLAG" and sev not in ("FLAG", "MED"):
-                    continue
-                if sev_f == "PASS" and sev not in ("PASS", "CLEAN"):
-                    continue
-                if q_f:
-                    blob = json.dumps(ev, ensure_ascii=False).lower()
-                    if q_f not in blob:
-                        continue
-                filtered.append(ev)
+            filtered = collect_events(
+                limit=1000,
+                layer_filter=layer_f,
+                sev_filter=sev_f,
+                agent_filter=agent_f,
+                q_filter=q_f,
+            )
 
             stamp = time.strftime("%Y%m%d-%H%M%S")
             if fmt == "csv":
@@ -1682,6 +1939,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", f'attachment; filename="gatenx-events-{stamp}.csv"')
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -1697,6 +1956,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Disposition", f'attachment; filename="gatenx-events-{stamp}.json"')
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -1717,6 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/x-pem-file")
             self.send_header("Content-Disposition", 'attachment; filename="gatenx-ca-bundle.pem"')
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -1737,6 +1999,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/x-pem-file")
             self.send_header("Content-Disposition", 'attachment; filename="gatenx-ca.pem"')
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -1744,8 +2007,11 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1763,21 +2029,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-GateNx-CSRF") != "1":
             self._send_json(403, {"ok": False, "error": "Missing X-GateNx-CSRF header"})
             return
-        # Real admin authentication: prevents local protected agents from disabling GateNx via curl
-        if not check_admin_token(self.headers):
-            self._send_json(
-                401,
-                {
-                    "ok": False,
-                    "error": "Unauthorized: missing or invalid X-GateNx-Admin-Token (see GateNx startup terminal)",
-                },
-            )
+        # Real admin authentication with brute-force throttling + failure alerts
+        if not self._require_admin_token():
             return
-        n, cl_err = parse_content_length(self.headers.get("Content-Length"), min(MAX_REQUEST_BODY, 256_000))
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1 or self.headers.get("Transfer-Encoding"):
+            self._send_json(400, {"ok": False, "error": "Conflicting Content-Length / Transfer-Encoding"})
+            return
+        n, cl_err = parse_content_length(cl_headers[0] if cl_headers else None, min(MAX_REQUEST_BODY, 256_000))
         if cl_err:
             self._send_json(400, {"ok": False, "error": cl_err})
             return
-        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            raw = read_body_with_deadline(self.rfile, n, sock=getattr(self, "connection", None)) if n else b"{}"
+        except TimeoutError:
+            self._send_json(408, {"ok": False, "error": "Request body read timed out"})
+            return
         try:
             incoming = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -1792,7 +2059,9 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             save_settings(merged)
-            apply_settings_to_runtime(merged)
+            # Explicit Dashboard operator save intentionally updates runtime toggles
+            apply_settings_to_runtime(merged, honor_env=False)
+            clear_collect_cache()
         except Exception as e:
             self._send_json(500, {"ok": False, "error": f"Failed to persist settings: {str(e)[:120]}"})
             return
@@ -1823,8 +2092,10 @@ def main():
     print(f"GateNx dashboard: http://{HOST}:{PORT}")
     if READ_ONLY:
         print("  Settings API: LOCKED (read-only mode)")
+    elif sys.stdout.isatty() and os.environ.get("GATENX_SUPPRESS_TOKEN_STDOUT", "").strip() != "1":
+        print(f"  Admin Token:  {ADMIN_TOKEN}")
     else:
-        print(f"  Admin URL:    http://{HOST}:{PORT}/?token={ADMIN_TOKEN}")
+        print("  Auth:         protected by in-memory admin token (hidden in non-TTY output)")
     try:
         server.serve_forever()
     finally:

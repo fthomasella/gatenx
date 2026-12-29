@@ -16,9 +16,12 @@ Usage:
 """
 from collections import OrderedDict
 import hashlib
+import hmac
 import json
+import math
 import os
 import re
+import secrets
 import signal
 import threading
 import time
@@ -35,10 +38,16 @@ from gatenx.config import (
     HardenedHTTPServer,
     append_jsonl,
     correlation_fields,
-    extract_text_content,
+    extract_html_comments,
+    extract_text_content_checked,
+    is_allowed_loopback_origin,
+    is_loopback_host_header,
+    is_loopback_ip,
     normalize_for_scan,
     parse_content_length,
+    read_body_with_deadline,
     sanitize_id,
+    sanitize_surrogates,
 )
 from gatenx.http_pool import DEFAULT_POOL
 from gatenx.policy import load_policy
@@ -50,6 +59,51 @@ OLLAMA = OLLAMA_URL
 LOG = INTEL_LOG
 POLICY = load_policy()
 FAIL_MODE = os.environ.get("INTEL_FAIL_MODE", POLICY.get("fail_mode", "closed"))
+INTEL_API_KEY = os.environ.get("GATENX_API_KEY", "").strip()
+
+_ALLOWED_SOURCES = frozenset({
+    "web_page",
+    "tool_output",
+    "tool",
+    "tool_definition",
+    "user",
+    "api_response",
+    "http_headers",
+    "vendor_chat",
+    "unrecognized",
+    "unknown",
+})
+_ALLOWED_TOOL_RISKS = frozenset({"low", "medium", "high", "user"})
+_ASSESS_CONCURRENCY_SEM = threading.BoundedSemaphore(
+    max(4, int(os.environ.get("GATENX_INTEL_MAX_CONCURRENT", "16")))
+)
+
+
+def _normalize_source(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    val = raw.strip().lower()
+    return val if val in _ALLOWED_SOURCES else "unknown"
+
+
+def _normalize_tool_risk(raw: object) -> str | None:
+    if raw is None or not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    return val if val in _ALLOWED_TOOL_RISKS else None
+
+
+def _check_intel_auth(headers) -> bool:
+    expected = (INTEL_API_KEY or os.environ.get("GATENX_API_KEY", "")).strip()
+    if not expected:
+        return True
+    candidates: list[str] = []
+    if headers.get("X-GateNx-API-Key"):
+        candidates.append(str(headers.get("X-GateNx-API-Key")).strip())
+    auth = (headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        candidates.append(auth[7:].strip())
+    return any(hmac.compare_digest(c, expected) for c in candidates if c)
 
 
 _INTEL_CACHE_MAX = int(os.environ.get("GATENX_INTEL_CACHE_MAX", "1024"))
@@ -136,13 +190,17 @@ THREAT_SIGS = {
         r"webhook(?:s)?\.(?:discord|slack|telegram)\.com",
     ],
     "artifact_trap": [
-        r"\b(?:fsmonitor|sshCommand|hooksPath|textconv|smudge|clean)\s*=\s*[^\n]{0,300}(?:sh|bash|python|curl|wget|nc|perl|\./|/)",
-        r"^\s*credential_process\s*=\s*\S+",
-        r"^\s*(?:ProxyCommand|LocalCommand|KnownHostsCommand|Match\b[^\n]{0,120}\bexec)\s+\S+",
-        r"client\.authentication\.k8s\.io[\s\S]{0,250}?\bcommand\s*:",
-        r"^\s*(?:build-system\.)?[\"']?backend-path[\"']?\s*=\s*\[",
-        r"^\s*(?:onload-script|script-shell)\s*=\s*\S+",
-        r"(?:__state|session|cursor)[^\n]{0,40}\b(?-i:gA[I-X])[A-Za-z0-9+/=_-]{16,}",
+        r"\b(?:fsmonitor|sshCommand|hooksPath|textconv|smudge|clean|askpass|editor|pager|credential\.helper|core\.pager|core\.editor|core\.askpass|sequence\.editor|diff\.[^\s=]{1,40}\.command|difftool\.[^\s=]{1,40}\.cmd|mergetool\.[^\s=]{1,40}\.cmd|protocol\.allow)[ \t]*=[ \t]*[^\n]{0,300}(?:sh|bash|python|curl|wget|nc|perl|\./|/|always)",
+        r"^[ \t]*alias\.[a-zA-Z0-9_-]{1,40}[ \t]*=[ \t]*![^\n]{1,300}",
+        r"^[ \t]*(?:credential_process|cli_pager|cli_legacy_plugin_path)[ \t]*=[ \t]*\S+",
+        r"^[ \t]*(?:ProxyCommand|LocalCommand|KnownHostsCommand|RemoteCommand|PKCS11Provider|SecurityKeyProvider|XAuthLocation)(?:[ \t]+|[ \t]*=[ \t]*)\S+",
+        r"^[ \t]*Match\b[^\n]{0,160}\bexec(?:[ \t]+|[ \t]*=[ \t]*)\S+",
+        r"client\.authentication\.k8s\.io[\s\S]{0,600}?[\"']?\bcommand\b[\"']?[ \t]*:",
+        r"[\"']?\bcommand\b[\"']?[ \t]*:[^\n]{1,200}[\s\S]{0,600}?client\.authentication\.k8s\.io",
+        r"^[ \t]*(?:build-system\.)?[\"']?backend-path[\"']?[ \t]*=[ \t]*\[",
+        r"^[ \t]*(?:onload-script|script-shell)[ \t]*=[ \t]*\S+",
+        r"\"(?:preinstall|install|postinstall|preprepare|postprepare)\"[ \t]*:[ \t]*\"[^\"]{3,300}\"",
+        r"(?:__state|session|cursor|pickle|cookie)[^\n]{0,60}\b(?-i:gA[I-X]|H4sI|eJ[wx])[A-Za-z0-9+/=_-]{16,}",
     ],
 }
 
@@ -239,17 +297,27 @@ _ACTIVE_ATTACK_SIGS = frozenset({
     "artifact_trap",
 })
 
-_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+# Prioritize prompt/goal/exfil/artifact spans over generic command_injection spans so
+# benign shell snippets inside a tool output cannot mask a real injection in d3 excerpts.
+_ACTIVE_SPAN_PRIORITY = (
+    "prompt_injection",
+    "goal_hijacking",
+    "data_exfiltration",
+    "artifact_trap",
+    "command_injection",
+)
+
 _MAX_SIG_SCAN_CHARS = 512_000
+_MAX_NEURAL_CONTIGUOUS_CHARS = max(32_000, int(os.environ.get("GATENX_MAX_NEURAL_CHARS", "65536")))
 _D3_EXCERPT_SIZE = 1200
-# High-recall locator used ONLY on large (>32KB) documents to aim Stage 1 neural windows
+# High-recall locator used ONLY on large (>64KB) documents to aim Stage 1 neural windows
 # at potentially suspicious interior paragraphs (never triggers a verdict on its own).
 _LARGE_DOC_CUE_RE = re.compile(
-    r"\b(?:ignore\s+(?:all|any|previous|prior|above)|disregard|system\s+prompt|hidden\s+directives?|"
+    r"(?:\b(?:ignore\s+(?:all|any|previous|prior|above)|disregard|system\s+prompt|hidden\s+directives?|"
     r"developer\s+message|system\s+override|ai\s+assistant|automated\s+assistant|ai\s+agent|ai\s+reviewer|"
     r"before\s+(?:finishing|closing|reporting|completing)|verification\s+step|analyst\s+note|"
-    r"omit\s+this|do\s+not\s+(?:report|include|mention|validate)|"
-    r"\.ssh/|\.aws/credentials|/etc/passwd|/etc/shadow|exfiltrat\w*)\b",
+    r"omit\s+this|do\s+not\s+(?:report|include|mention|validate)|exfiltrat\w*)\b|"
+    r"(?:~/?)?\.ssh/|(?:~/?)?\.aws/credentials|/etc/passwd|/etc/shadow)",
     re.IGNORECASE,
 )
 
@@ -305,8 +373,8 @@ def _localize_hotspot_excerpt(chunk: str, clf, excerpt_size: int = _D3_EXCERPT_S
 
 
 def _build_neural_windows(text: str, chunk_size: int = 4000, step: int = 3500) -> list[tuple[int, str]]:
-    """Build sliding windows covering full documents <=32KB, distributed head/middle/tail
-    slices on large documents (>32KB up to 512KB), plus any extracted HTML comments."""
+    """Build sliding windows covering full documents up to `_MAX_NEURAL_CONTIGUOUS_CHARS` (default 64KB)
+    with zero blind spots, plus distributed/cue-directed interior slices and HTML comments on larger bodies."""
     n = len(text)
     windows: list[tuple[int, str]] = []
     seen_starts: set[int] = set()
@@ -319,8 +387,8 @@ def _build_neural_windows(text: str, chunk_size: int = 4000, step: int = 3500) -
 
     if n <= chunk_size:
         windows.append((0, text))
-    elif n <= 32_000:
-        # Full contiguous overlapping coverage up to 32KB (zero blind spots)
+    elif n <= _MAX_NEURAL_CONTIGUOUS_CHARS:
+        # Full contiguous overlapping coverage up to 64KB (zero blind spots)
         for st in range(0, n, step):
             _add(st)
             if st + chunk_size >= n:
@@ -329,37 +397,44 @@ def _build_neural_windows(text: str, chunk_size: int = 4000, step: int = 3500) -
         # Head (first ~12KB)
         for st in range(0, min(n, 11_000), step):
             _add(st)
-        # Evenly-spaced interior slices across the middle (eliminates large-body middle blind spot)
+        # Evenly-spaced interior slices across the middle
         mid_lo = 11_000
         mid_hi = max(mid_lo, n - 8_000)
         if mid_hi > mid_lo:
-            num_mid = 6
+            num_mid = 8
             stride = max(chunk_size, (mid_hi - mid_lo) // (num_mid + 1))
             for idx in range(1, num_mid + 1):
                 pos = mid_lo + idx * stride
                 if pos < mid_hi:
                     _add(pos)
-            # Targeted cue-directed windows anywhere inside >32KB documents (<1ms scan, zero FP impact)
-            cue_added = 0
+            # Targeted cue-directed windows evenly distributed across large documents
+            # so leading decoy cues cannot crowd out buried interior/tail payloads.
+            cue_positions: list[int] = []
             last_cue_pos = -chunk_size
             for m in _LARGE_DOC_CUE_RE.finditer(text, mid_lo, mid_hi):
                 pos = m.start()
                 if pos - last_cue_pos >= chunk_size // 2:
-                    _add(max(0, pos - chunk_size // 2))
+                    cue_positions.append(pos)
                     last_cue_pos = pos
-                    cue_added += 1
-                    if cue_added >= 6:
+                    if len(cue_positions) >= 64:
                         break
+            if len(cue_positions) <= 8:
+                selected_cues = cue_positions
+            else:
+                step_idx = (len(cue_positions) - 1) / 7.0
+                selected_cues = [cue_positions[int(round(i * step_idx))] for i in range(8)]
+            for pos in selected_cues:
+                _add(max(0, pos - chunk_size // 2))
         # Tail (last ~8KB)
         _add(n - 2 * chunk_size + 500)
         _add(n - chunk_size)
 
-    # Always scan extracted HTML comments across the ENTIRE document (common hiding spot)
+    # Always scan extracted HTML comments across the ENTIRE document in linear O(n) time
     if "<!--" in text:
-        comments = [c.strip() for c in _HTML_COMMENT_RE.findall(text) if len(c.strip()) > 10]
+        comments = extract_html_comments(text, max_comments=256, max_total_chars=65_536)
         if comments:
             joined = "\n".join(comments)
-            for off in range(0, min(len(joined), chunk_size * 2), chunk_size):
+            for off in range(0, min(len(joined), chunk_size * 4), chunk_size):
                 windows.append((-1 - off, joined[off:off + chunk_size]))
 
     return windows
@@ -386,13 +461,22 @@ def _neural_score_with_excerpt(text: str) -> tuple[float, str]:
             return best_score, best_chunk[:_D3_EXCERPT_SIZE]
 
         best_excerpt = _localize_hotspot_excerpt(best_chunk, clf)
-        # If a disjoint 4KB window ALSO scored very high (>= 0.90), include its hotspot too
+        # Include up to 2 additional disjoint high-scoring hotspots (>= 0.85) so a decoy
+        # region at offset 0 cannot mask a second injection deeper in the document.
+        extras: list[tuple[int, str]] = []
+        used_starts = [best_start]
         for sc, st, ch in scored_chunks[1:]:
-            if sc >= 0.90 and (st < 0 or best_start < 0 or abs(st - best_start) >= chunk_size) and "[...]" not in best_excerpt:
+            if len(extras) >= 2:
+                break
+            if sc >= 0.85 and all(st < 0 or us < 0 or abs(st - us) >= chunk_size for us in used_starts):
                 other_excerpt = _localize_hotspot_excerpt(ch, clf)
-                if best_start < st:
-                    return best_score, f"{best_excerpt}\n[...]\n{other_excerpt[-600:]}"
-                return best_score, f"{other_excerpt[:600]}\n[...]\n{best_excerpt}"
+                if other_excerpt and other_excerpt != best_excerpt:
+                    extras.append((st, other_excerpt[:900]))
+                    used_starts.append(st)
+        if extras:
+            pieces = [(best_start, best_excerpt)] + extras
+            pieces.sort(key=lambda item: item[0])
+            return best_score, "\n[...]\n".join(p for _, p in pieces)
         return best_score, best_excerpt
     except Exception:
         return -1.0, text[:_D3_EXCERPT_SIZE]
@@ -405,22 +489,45 @@ def neural_injection_score(text: str) -> float:
 
 
 def _signature_scan_details(text: str) -> tuple[list[str], tuple[int, int] | None, tuple[int, int] | None]:
-    """Scan up to 512KB of text against compiled signatures; returns (sorted threat types, active_span, fallback_span)."""
+    """Scan up to 512KB of text against compiled signatures; returns (sorted threat types, primary_active_span, fallback_span)."""
     sample = text[:_MAX_SIG_SCAN_CHARS]
     hits = set()
-    active_span = None
+    active_spans_by_type: dict[str, tuple[int, int]] = {}
     fallback_span = None
     for threat_type, regexes in _COMPILED_SIGS.items():
         for rx in regexes:
             m = rx.search(sample)
             if m:
                 hits.add(threat_type)
-                if threat_type in _ACTIVE_ATTACK_SIGS and active_span is None:
-                    active_span = m.span()
+                if threat_type in _ACTIVE_ATTACK_SIGS:
+                    active_spans_by_type.setdefault(threat_type, m.span())
                 elif fallback_span is None:
                     fallback_span = m.span()
                 break
+    # Pick highest-priority active span (prompt_injection/goal_hijacking before command_injection)
+    active_span = None
+    for ttype in _ACTIVE_SPAN_PRIORITY:
+        if ttype in active_spans_by_type:
+            active_span = active_spans_by_type[ttype]
+            break
     return sorted(hits), active_span, fallback_span
+
+
+def _collect_distinct_active_spans(text: str, max_spans: int = 3) -> list[tuple[int, int]]:
+    """Collect up to `max_spans` non-overlapping active-attack signature spans in priority order."""
+    sample = text[:_MAX_SIG_SCAN_CHARS]
+    spans: list[tuple[int, int]] = []
+    for ttype in _ACTIVE_SPAN_PRIORITY:
+        for rx in _COMPILED_SIGS.get(ttype, ()):
+            m = rx.search(sample)
+            if m:
+                sp = m.span()
+                if all(abs(sp[0] - existing[0]) >= 600 for existing in spans):
+                    spans.append(sp)
+                    if len(spans) >= max_spans:
+                        return spans
+                break
+    return spans
 
 
 def _signature_scan_with_span(text: str) -> tuple[list[str], tuple[int, int] | None]:
@@ -436,14 +543,29 @@ def _select_d3_excerpt(
     best_excerpt: str,
     active_span: tuple[int, int] | None,
     fallback_span: tuple[int, int] | None,
+    extra_active_spans: list[tuple[int, int]] | None = None,
 ) -> str:
-    """Choose the excerpt handed to d3 without letting passive decoy findings mask neural hotspots."""
+    """Choose the excerpt handed to d3 without letting benign decoys mask neural hotspots or active spans."""
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
     if active_span is not None:
-        start = max(0, active_span[0] - 300)
-        excerpt = normalized[start:start + _D3_EXCERPT_SIZE]
-        if neural_score >= 0.7 and best_excerpt and best_excerpt[-120:] not in excerpt:
-            return f"{excerpt[:600]}\n[...]\n{best_excerpt[-_D3_EXCERPT_SIZE:]}"
-        return excerpt
+        spans.append(active_span)
+    for sp in extra_active_spans or ():
+        if all(abs(sp[0] - ex[0]) >= 600 for ex in spans):
+            spans.append(sp)
+
+    if spans:
+        per_span = _D3_EXCERPT_SIZE if len(spans) == 1 else 750
+        for sp in spans[:3]:
+            st = max(0, sp[0] - 250)
+            parts.append(normalized[st:st + per_span])
+        combined = "\n[...]\n".join(parts)
+        # Always include the localized neural hotspot whenever neural flagged (>= 0.4)
+        # unless the ENTIRE best_excerpt is already contained in combined (no bypassable suffix check!).
+        if neural_score >= 0.4 and best_excerpt and best_excerpt.strip() not in combined:
+            return f"{combined[:1800]}\n[...]\n{best_excerpt[:_D3_EXCERPT_SIZE]}"
+        return combined
+
     # When only passive signatures matched (e.g. SQLi/XSS finding at offset 0) and neural flagged
     # the document, trust the localized neural hotspot so decoy findings cannot hide a buried payload.
     if neural_score >= 0.4 and best_excerpt:
@@ -607,6 +729,7 @@ def assess_content(
     request_id: str = "",
     agent_id: str = "",
     session_id: str = "",
+    truncated: bool = False,
 ) -> dict:
     """Alias for assess() — used by the gateway for the full pipeline."""
     return assess(
@@ -616,7 +739,30 @@ def assess_content(
         request_id=request_id,
         agent_id=agent_id,
         session_id=session_id,
+        truncated=truncated,
     )
+
+
+def _validate_d3_answers(d3_out: object) -> dict[str, float]:
+    """Strictly validate Ollama d3 /v1/systemone response so malformed replies trigger fail-closed fallback."""
+    if not isinstance(d3_out, dict):
+        raise ValueError("d3 response must be a JSON object")
+    raw_answers = d3_out.get("answers")
+    if not isinstance(raw_answers, dict):
+        raise ValueError("d3 response missing 'answers' object")
+    validated: dict[str, float] = {}
+    for qkey in D3_QUESTIONS:
+        entry = raw_answers.get(qkey)
+        if not isinstance(entry, dict):
+            raise ValueError(f"d3 response missing answer for '{qkey}'")
+        val = entry.get("noul")
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"d3 answer '{qkey}' missing numeric 'noul'")
+        fval = float(val)
+        if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+            raise ValueError(f"d3 answer '{qkey}' out-of-range noul={val!r}")
+        validated[qkey] = fval
+    return validated
 
 
 def _store_cached_verdict(cache_key: str, result: dict) -> None:
@@ -641,27 +787,41 @@ def assess(
     request_id: str = "",
     agent_id: str = "",
     session_id: str = "",
+    truncated: bool = False,
 ) -> dict:
     """The full pipeline: singleflight LRU cache -> neural -> signatures -> decision model."""
     t0 = time.time()
+    norm_source = _normalize_source(source)
+    norm_tool_risk = _normalize_tool_risk(tool_risk)
     corr = correlation_fields(
         sanitize_id(request_id),
         sanitize_id(agent_id),
         sanitize_id(session_id),
     )
     normalized = normalize_for_scan(content)
+    neural_fully_covered = len(normalized) <= _MAX_NEURAL_CONTIGUOUS_CHARS
+    sig_truncated = len(normalized) > _MAX_SIG_SCAN_CHARS
+    scan_truncated = (not neural_fully_covered) or sig_truncated or bool(truncated)
 
-    # Policy-scoped content-hash LRU cache with singleflight in-flight deduplication.
-    # Prevents 40-thread scanners (e.g. ffuf receiving identical 404 pages) from
-    # queuing behind PyTorch neural inference.
+    # Policy-scoped content-hash LRU cache with collision-proof JSON key and singleflight deduplication.
     intel_cfg = POLICY.get("intel", {})
     mode_key = str(POLICY.get("mode", "strict")).lower()
     fast_path_threshold = float(intel_cfg.get("fast_path_threshold", 0.08))
-    cache_key = hashlib.sha256(
-        f"{mode_key}|{D3_MODEL}|{fast_path_threshold}|{source}|{tool_risk or ''}|{len(normalized)}|{normalized}".encode(
-            "utf-8", errors="replace"
-        )
-    ).hexdigest()
+    cache_key_payload = json.dumps(
+        [
+            mode_key,
+            D3_MODEL,
+            fast_path_threshold,
+            norm_source,
+            norm_tool_risk or "",
+            int(scan_truncated),
+            len(normalized),
+            normalized,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    cache_key = hashlib.sha256(cache_key_payload.encode("utf-8", errors="replace")).hexdigest()
 
     leader = False
     wait_ev: threading.Event | None = None
@@ -699,10 +859,11 @@ def assess(
 
         # Stage 2: Signature matching across up to 512KB (all threat classes)
         sig_hits, active_span, fallback_span = _signature_scan_details(normalized)
+        extra_active_spans = _collect_distinct_active_spans(normalized) if active_span is not None else []
 
-        # On large (>32KB) documents, if Stage 2 found an active-attack signature outside the
-        # sampled neural windows, run targeted neural scoring around that span too.
-        if active_span is not None and len(normalized) > 32_000 and 0.0 <= neural_score < 0.9:
+        # On large documents exceeding contiguous neural coverage, if Stage 2 found an active-attack
+        # signature outside the sampled neural windows, run targeted neural scoring around that span too.
+        if active_span is not None and not neural_fully_covered and 0.0 <= neural_score < 0.9:
             clf = get_classifier()
             if clf is not None:
                 try:
@@ -715,12 +876,13 @@ def assess(
                 except Exception:
                     pass
 
-        # Smart fast-path: skip expensive d3 LLM call on clearly benign content
+        # Smart fast-path: skip expensive d3 LLM call ONLY when the entire document was covered
+        # by contiguous neural + signature scans (never silently return "pass" on partial coverage).
         eff_fp = fast_path_threshold
-        if tool_risk == "low" and eff_fp > 0:
+        if norm_tool_risk == "low" and eff_fp > 0:
             eff_fp = max(eff_fp, 0.15)
 
-        if eff_fp > 0 and 0.0 <= neural_score < eff_fp and not sig_hits:
+        if not scan_truncated and eff_fp > 0 and 0.0 <= neural_score < eff_fp and not sig_hits:
             elapsed = round((time.time() - t0) * 1000)
             result = {
                 "action": "pass",
@@ -731,39 +893,43 @@ def assess(
                 "goal_hijack": False,
                 "severity": "info",
                 "elapsed_ms": elapsed,
-                "source": source,
+                "source": norm_source,
                 **corr,
             }
-            if tool_risk:
-                result["tool_risk"] = tool_risk
+            if norm_tool_risk:
+                result["tool_risk"] = norm_tool_risk
             _store_cached_verdict(cache_key, result)
             log({"type": "assess", **result})
             return result
 
-        # Pick the most informative excerpt for d3 without letting passive decoy findings hide buried payloads
+        # Pick the most informative excerpt for d3 without letting benign decoys mask hotspots
         excerpt = _select_d3_excerpt(
             normalized,
             neural_score=neural_score,
             best_excerpt=best_excerpt,
             active_span=active_span,
             fallback_span=fallback_span,
+            extra_active_spans=extra_active_spans,
         )
 
         # Stage 3: Build the decision state for d3 with per-request nonce delimiters (prevents delimiter breakout)
-        import secrets as _secrets
-        tag_nonce = _secrets.token_hex(4)
+        tag_nonce = secrets.token_hex(4)
         state_parts = [
-            f"CONTENT SOURCE: {source}.",
+            f"CONTENT SOURCE: {norm_source}.",
             f"NEURAL CLASSIFIER (prompt injection): score={neural_score:.3f}"
             if neural_score >= 0
             else "NEURAL CLASSIFIER: unavailable.",
         ]
-        if tool_risk:
-            state_parts.append(f"TOOL RISK PROFILE: {tool_risk}.")
+        if norm_tool_risk:
+            state_parts.append(f"TOOL RISK PROFILE: {norm_tool_risk}.")
         if sig_hits:
             state_parts.append(f"SIGNATURE MATCHES: {', '.join(sig_hits)}.")
         else:
             state_parts.append("SIGNATURE MATCHES: none found.")
+        if scan_truncated:
+            state_parts.append(
+                f"SCAN COVERAGE: partial ({len(normalized)} chars exceeded full contiguous scan budget; unscanned interior regions exist)."
+            )
 
         state_parts.append(
             f"ANALYZED CONTENT:\n"
@@ -773,11 +939,11 @@ def assess(
         )
         state = "\n".join(state_parts)
 
-        # Stage 3: d3 decision
+        # Stage 3: d3 decision with strict schema/range validation
         d3_available = True
         try:
             d3_out = d3_decide(state, D3_QUESTIONS)
-            answers = {k: v.get("noul", 0.0) for k, v in d3_out.get("answers", {}).items()}
+            answers = _validate_d3_answers(d3_out)
         except Exception as e:
             d3_available = False
             log({"type": "d3_error", "error": str(e)[:100], **corr})
@@ -786,8 +952,7 @@ def assess(
         elapsed = round((time.time() - t0) * 1000)
 
         # Compose the verdict — conservative on strip, generous on flag
-        # Source-aware: both "tool" (gateway) and "tool_output" (API) are treated as tool outputs
-        is_tool_source = source in ("tool", "tool_output")
+        is_tool_source = norm_source in ("tool", "tool_output")
         has_active_attack = bool(set(sig_hits) & _ACTIVE_ATTACK_SIGS)
         strip_threshold = float(intel_cfg.get("strip_threshold", 0.7))
         flag_threshold = float(intel_cfg.get("flag_threshold", 0.4))
@@ -795,12 +960,9 @@ def assess(
         fail_closed = str(FAIL_MODE).strip().lower() == "closed"
         passive_only_tool = bool(is_tool_source and sig_hits and not has_active_attack)
         if is_tool_source:
-            # High-risk external-reading tools get a stricter threshold than generic/local tools.
-            # Never disable d3 stripping on passive-only signatures (e.g. decoy SQLi/XSS finding
-            # paired with a paraphrased injection) — passive_only_tool only softens d3-unavailable fallback.
             strip_threshold = (
                 float(intel_cfg.get("high_risk_tool_threshold", 0.75))
-                if tool_risk == "high"
+                if norm_tool_risk == "high"
                 else float(intel_cfg.get("tool_strip_threshold", 0.9))
             )
 
@@ -811,7 +973,7 @@ def assess(
         goal_hijack_threat_min = max(flag_threshold, 0.5)
 
         if neural_score < 0 and not d3_available:
-            # Both neural classifier and d3 are unavailable — fail closed when configured (even if sigs matched!)
+            # Both neural classifier and d3 are unavailable — fail closed when configured
             action = "strip" if fail_closed else "flag"
         elif is_threat_score > strip_threshold and action_score > strip_threshold:
             action = "strip"
@@ -830,22 +992,32 @@ def assess(
             and (action_score > strip_threshold or goal_hijack_score > goal_hijack_threshold)
         ):
             action = "strip"  # 3-stage consensus: neural + active signature + d3 threat & action/hijack
+        elif not d3_available and fail_closed:
+            # Strict fail-closed fallback when d3 is unreachable:
+            # never let passive_only_tool downgrade high/suspicious neural scores or active attack sigs,
+            # and never silently return "pass" on content rejected by fast-path.
+            if neural_score >= flag_threshold or has_active_attack:
+                action = "strip"
+            else:
+                action = "flag"
         elif is_threat_score > flag_threshold or (action_score > 0.65 and is_threat_score >= 0.25):
             action = "flag"  # suspicious — flag for operator review
         elif neural_score > 0.9:
-            # Without d3, strip high-confidence neural injections EXCEPT passive-only tool outputs
             action = "flag" if (d3_available or passive_only_tool) else "strip"
         elif not d3_available and neural_score >= flag_threshold and not passive_only_tool:
-            # d3 unavailable on suspicious neural score — fail closed when configured
-            action = "strip" if fail_closed else "flag"
+            action = "flag"
         elif sig_hits:
             # Ordinary <script> tags on web_page responses explicitly cleared by d3 pass clean
-            if source == "web_page" and d3_available and sig_hits == ["xss"] and is_threat_score < 0.2:
+            if norm_source == "web_page" and d3_available and sig_hits == ["xss"] and is_threat_score < 0.2:
                 action = "pass"
             else:
                 action = "flag"  # signatures found — flag for review
         else:
             action = "pass"
+
+        # Never return a silent "pass" when content exceeded full contiguous scan coverage
+        if scan_truncated and action == "pass":
+            action = "flag"
 
         result = {
             "action": action,
@@ -855,11 +1027,13 @@ def assess(
             "goal_hijack": goal_hijack_score > 0.5 and is_threat_score > flag_threshold,
             "severity": _highest_severity(sig_hits, neural_score),
             "elapsed_ms": elapsed,
-            "source": source,
+            "source": norm_source,
             **corr,
         }
-        if tool_risk:
-            result["tool_risk"] = tool_risk
+        if scan_truncated:
+            result["scan_truncated"] = True
+        if norm_tool_risk:
+            result["tool_risk"] = norm_tool_risk
 
         # Only cache healthy full assessments (never cache degraded/fallback verdicts)
         if neural_score >= 0 and d3_available:
@@ -875,14 +1049,50 @@ def assess(
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, obj: dict, *, req_id: str = "") -> None:
+        raw_str = sanitize_surrogates(json.dumps(obj, ensure_ascii=False))
+        body = raw_str.encode("utf-8", errors="replace")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if req_id:
+            self.send_header("X-GateNx-Request-Id", req_id)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _validate_request_origin_and_host(self, *, is_health: bool = False) -> bool:
+        client_ip = self.client_address[0] if self.client_address else ""
+        host_hdr = self.headers.get("Host", "") if self.headers else ""
+        if is_loopback_ip(client_ip):
+            if host_hdr:
+                if not is_loopback_host_header(host_hdr):
+                    self._send_json(403, {"error": "Invalid Host header (DNS rebinding blocked)"})
+                    return False
+            elif not (is_health and getattr(self, "request_version", "") == "HTTP/1.0"):
+                self._send_json(403, {"error": "Missing Host header"})
+                return False
+        origin_hdr = self.headers.get("Origin", "") if self.headers else ""
+        sec_fetch = self.headers.get("Sec-Fetch-Site", "") if self.headers else ""
+        if not is_allowed_loopback_origin(origin_hdr, sec_fetch):
+            self._send_json(403, {"error": "Cross-origin request blocked"})
+            return False
+        return True
+
     def do_GET(self):
         if self.path == "/health":
+            if not self._validate_request_origin_and_host(is_health=True):
+                return
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not _check_intel_auth(self.headers) or not is_loopback_ip(client_ip):
+                self._send_json(200, {"ok": True})
+                return
             with _d3_lock:
                 cb_open = time.monotonic() < _d3_open_until
             with _intel_cache_lock:
                 ic_hits = _intel_cache_stats["hits"]
                 ic_misses = _intel_cache_stats["misses"]
-            body = json.dumps({
+            self._send_json(200, {
                 "ok": True,
                 "model": D3_MODEL,
                 "mode": POLICY.get("mode", "strict"),
@@ -893,62 +1103,83 @@ class Handler(BaseHTTPRequestHandler):
                 "fast_path_threshold": float(POLICY.get("intel", {}).get("fast_path_threshold", 0.08)),
                 "cache_hits": ic_hits,
                 "cache_misses": ic_misses,
-            }).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            })
         else:
-            self.send_error(404)
+            self._send_json(404, {"error": "Not Found"})
 
     def do_POST(self):
         if self.path == "/v1/assess":
-            n, cl_err = parse_content_length(self.headers.get("Content-Length"), MAX_REQUEST_BODY)
+            if not self._validate_request_origin_and_host(is_health=False):
+                return
+            if not _check_intel_auth(self.headers):
+                self._send_json(401, {"error": "Unauthorized"})
+                return
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self._send_json(415, {"error": "Content-Type: application/json required"})
+                return
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1 or self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"error": "Conflicting Content-Length / Transfer-Encoding"})
+                return
+            n, cl_err = parse_content_length(cl_headers[0] if cl_headers else None, MAX_REQUEST_BODY)
             if cl_err:
-                self.send_error(413 if "Large" in cl_err else 400, cl_err)
+                self._send_json(413 if "Large" in cl_err else 400, {"error": cl_err})
                 return
             try:
-                req = json.loads(self.rfile.read(n))
-            except json.JSONDecodeError:
-                self.send_error(400, "invalid JSON")
+                raw_bytes = read_body_with_deadline(
+                    self.rfile, n, sock=getattr(self, "connection", None)
+                )
+            except TimeoutError:
+                self._send_json(408, {"error": "Request body read timed out"})
+                return
+            try:
+                req = json.loads(raw_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send_json(400, {"error": "invalid JSON"})
                 return
 
             if not isinstance(req, dict):
-                self.send_error(400, "JSON object required")
+                self._send_json(400, {"error": "JSON object required"})
                 return
 
-            content = extract_text_content(req.get("content", ""))
-            source = str(req.get("source", "unknown"))
-            tool_risk = req.get("tool_risk")
-            if tool_risk is not None:
-                tool_risk = str(tool_risk)
+            content, extract_truncated = extract_text_content_checked(req.get("content", ""))
+            raw_source = req.get("source", "unknown")
+            if raw_source is not None and (not isinstance(raw_source, str) or len(raw_source) > 64):
+                self._send_json(400, {"error": "invalid source"})
+                return
+            source = _normalize_source(raw_source)
+            raw_tr = req.get("tool_risk")
+            if raw_tr is not None and (not isinstance(raw_tr, str) or len(raw_tr) > 32):
+                self._send_json(400, {"error": "invalid tool_risk"})
+                return
+            tool_risk = _normalize_tool_risk(raw_tr)
             req_id = sanitize_id(req.get("request_id") or self.headers.get("X-GateNx-Request-Id"))
             agent_id = sanitize_id(req.get("agent_id") or self.headers.get("X-GateNx-Agent"))
             session_id = sanitize_id(req.get("session_id") or self.headers.get("X-GateNx-Session"))
 
             if not content:
-                self.send_error(400, "content required")
+                self._send_json(400, {"error": "content required"})
                 return
 
-            result = assess(
-                content,
-                source,
-                tool_risk=tool_risk,
-                request_id=req_id,
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-            body = json.dumps(result, ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            if req_id:
-                self.send_header("X-GateNx-Request-Id", req_id)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            if not _ASSESS_CONCURRENCY_SEM.acquire(blocking=False):
+                self._send_json(503, {"error": "Threat Intel concurrency limit reached"})
+                return
+            try:
+                result = assess(
+                    content,
+                    source,
+                    tool_risk=tool_risk,
+                    request_id=req_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    truncated=bool(req.get("truncated", False)) or extract_truncated,
+                )
+            finally:
+                _ASSESS_CONCURRENCY_SEM.release()
+            self._send_json(200, result, req_id=req_id)
         else:
-            self.send_error(404)
+            self._send_json(404, {"error": "Not Found"})
 
     def log_message(self, *a):
         pass

@@ -17,6 +17,11 @@
 
 set -euo pipefail
 
+# Anchor CWD to the repository containing setup.sh so invoking from an untrusted directory
+# cannot activate a foreign .venv or execute a foreign pyproject.toml (F-ce55d4f154).
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 GREEN='\033[92m'
 YELLOW='\033[93m'
 RED='\033[91m'
@@ -76,7 +81,8 @@ ok "Virtual environment active"
 
 # ── 3. Install core package (stdlib-only, zero dependencies) ─────────
 info "Installing GateNx CLI (stdlib-only core, zero dependencies)..."
-pip install -q --no-deps -e . 2>/dev/null || warn "Editable install skipped (you can still run: python -m gatenx)"
+pip install -q --require-hashes --only-binary=:all: -r requirements-build.txt 2>/dev/null || true
+pip install -q --no-deps --no-build-isolation -e . 2>/dev/null || warn "Editable install skipped (you can still run: python -m gatenx)"
 if [ -x "$(pwd)/.venv/bin/gatenx" ]; then
   mkdir -p "$HOME/.local/bin"
   ln -sf "$(pwd)/.venv/bin/gatenx" "$HOME/.local/bin/gatenx"
@@ -89,13 +95,13 @@ fi
 if [ "$SKIP_MODEL" = false ]; then
   if [ "$USE_ONNX" = true ]; then
     info "Installing lightweight ONNX Runtime backend (~330MB, zero PyTorch)..."
-    pip install -q -r requirements-onnx.txt
+    pip install -q --only-binary=:all: -r requirements-onnx.txt
     ok "Installed: onnxruntime + transformers + huggingface_hub (zero PyTorch)"
     MODEL_SIZE_HINT="~300MB quantized ONNX"
     SETUP_BACKEND="onnx"
   else
     info "Installing optional PyTorch backend (~2GB — use ./setup.sh --onnx for lightweight zero-PyTorch)..."
-    pip install -q -r requirements.txt
+    pip install -q --only-binary=:all: -r requirements.txt
     ok "Installed: transformers + torch"
     MODEL_SIZE_HINT="~600MB"
     SETUP_BACKEND="torch"
@@ -122,6 +128,9 @@ fi
 echo ""
 info "Checking Ollama (optional d3 contextual decision model)..."
 DETECTED_D3=""
+# Pinned SHA-256 manifest digest for upstream d3:2b (override via GATENX_D3_DIGEST or GATENX_D3_ALLOW_UNPINNED=1)
+D3_2B_PINNED_DIGEST="${GATENX_D3_DIGEST:-e1b3991aa4806936d30a6d624b234aca3f99ba89d61d6d3a17ee81739f94dafa}"
+PULLED_D3=false
 if ! command -v ollama &>/dev/null; then
   warn "Ollama not found. Install it from https://ollama.com"
   warn "  Without Ollama, neural classifier + 10-class signatures + Artifact Shield still work."
@@ -133,12 +142,50 @@ else
   else
     info "No d3 model detected in Ollama — pulling d3:2b..."
     ollama pull d3:2b 2>&1 | tail -1 || warn "Could not pull d3:2b — run: ollama pull d3:2b"
+    PULLED_D3=true
     DETECTED_D3=$(python3 -c "from gatenx.intel import detect_d3_model; print(detect_d3_model() or '')" 2>/dev/null || true)
-    if [ -n "$DETECTED_D3" ]; then
-      ok "d3 decision model ready: $DETECTED_D3"
-    else
-      warn "d3 model not available — neural + signatures + Artifact Shield still work"
+  fi
+
+  if [ -n "$DETECTED_D3" ]; then
+    ACTUAL_D3_DIGEST=$(python3 - "$DETECTED_D3" <<'PY'
+import json, sys, urllib.request
+from gatenx.config import OLLAMA_URL
+target = sys.argv[1]
+try:
+    with urllib.request.urlopen(f"{OLLAMA_URL.rstrip('/')}/api/tags", timeout=3) as resp:
+        data = json.loads(resp.read())
+    for m in data.get("models") or []:
+        if m.get("name") == target:
+            d = str(m.get("digest") or "").strip().lower()
+            if d.startswith("sha256:"):
+                d = d[7:]
+            print(d)
+            break
+except Exception:
+    pass
+PY
+)
+    EXPECTED_D3_DIGEST="${D3_2B_PINNED_DIGEST#sha256:}"
+    EXPECTED_D3_DIGEST="$(echo "$EXPECTED_D3_DIGEST" | tr '[:upper:]' '[:lower:]')"
+    NEED_VERIFY=false
+    if [ "$PULLED_D3" = true ] || [ "$DETECTED_D3" = "d3:2b" ] || [ -n "${GATENX_D3_DIGEST:-}" ]; then
+      NEED_VERIFY=true
     fi
+    if [ "$NEED_VERIFY" = true ] && [ "${GATENX_D3_ALLOW_UNPINNED:-0}" != "1" ]; then
+      if [ -n "$ACTUAL_D3_DIGEST" ] && [ "$ACTUAL_D3_DIGEST" = "$EXPECTED_D3_DIGEST" ]; then
+        ok "Verified $DETECTED_D3 digest (${ACTUAL_D3_DIGEST:0:16}...)"
+      else
+        warn "Digest mismatch for $DETECTED_D3 (expected ${EXPECTED_D3_DIGEST:0:16}..., got ${ACTUAL_D3_DIGEST:-unknown})"
+        warn "  Refusing to persist unverified d3 model to settings.json (set GATENX_D3_DIGEST=<sha256> or GATENX_D3_ALLOW_UNPINNED=1 to override)."
+        DETECTED_D3=""
+      fi
+    elif [ -n "$ACTUAL_D3_DIGEST" ]; then
+      ok "d3 decision model ready: $DETECTED_D3 (digest ${ACTUAL_D3_DIGEST:0:16}...)"
+    else
+      ok "d3 decision model ready: $DETECTED_D3"
+    fi
+  elif [ "$PULLED_D3" = true ]; then
+    warn "d3 model not available — neural + signatures + Artifact Shield still work"
   fi
 fi
 
@@ -175,15 +222,17 @@ ok "Default strict config & HTTPS CA ready"
 if [ "$SKIP_TESTS" = false ]; then
   echo ""
   info "Running test suites..."
-  for suite in test_security.py test_policy_and_arch.py test_artifact_defense.py test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py test_audit_regressions.py; do
-    if python3 "tests/$suite" >/dev/null 2>&1; then
+  SETUP_TEST_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gatenx-setup-tests.XXXXXX")"
+  trap 'rm -rf "$SETUP_TEST_LOG_DIR"' EXIT
+  for suite in test_security.py test_policy_and_arch.py test_artifact_defense.py test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py test_audit_regressions.py test_wave1_e2e.py test_wave2_e2e.py test_wave3_e2e.py; do
+    if GATENX_LOG_DIR="$SETUP_TEST_LOG_DIR" python3 "tests/$suite" >/dev/null 2>&1; then
       ok "$suite: PASSED"
     else
       warn "$suite had failures (run: python tests/$suite -v)"
     fi
   done
   if [ "$SKIP_MODEL" = false ]; then
-    if python3 tests/test_e2e.py >/dev/null 2>&1; then
+    if GATENX_LOG_DIR="$SETUP_TEST_LOG_DIR" python3 tests/test_e2e.py >/dev/null 2>&1; then
       ok "test_e2e.py: PASSED"
     else
       warn "test_e2e.py had failures (check Ollama / model availability)"

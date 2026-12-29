@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -62,14 +63,15 @@ def start_stack(
     The Dashboard (:9098) and internal Threat Intel API (:9097) stay bound to localhost
     (`127.0.0.1`) unless explicitly overridden via `dashboard_host` / `DASHBOARD_HOST`.
     """
-    if policy_path is not None:
-        policy = load_policy(mode=mode, policy_path=policy_path)
-        if profile:
-            policy["profile"] = profile
+    eff_policy_path = policy_path or os.environ.get("GATENX_POLICY", "").strip() or None
+    if eff_policy_path is not None:
         if SETTINGS_PATH.exists():
             # Preserve saved non-policy runtime config (d3_model, ollama_url, routes, allow_private)
             saved = load_saved_settings()
-            apply_settings_to_runtime(saved)
+            apply_settings_to_runtime(saved, honor_env=True)
+        policy = load_policy(mode=mode, policy_path=eff_policy_path)
+        if profile:
+            policy["profile"] = profile
     elif SETTINGS_PATH.exists():
         saved = load_saved_settings()
         if mode is not None:
@@ -78,7 +80,7 @@ def start_stack(
             saved, _ = validate_and_merge_settings(saved, {"mode": mode})
         if profile:
             saved["profile"] = profile
-        policy = apply_settings_to_runtime(saved)
+        policy = apply_settings_to_runtime(saved, honor_env=True)
     else:
         policy = load_policy(mode=mode, policy_path=policy_path)
         if profile:
@@ -122,8 +124,10 @@ def start_stack(
         from gatenx import scanner
 
         scanner.set_policy(policy)
+        # Default Reverse Shield to loopback unless --reverse-host is explicitly specified
+        # (never silently inherit --host 0.0.0.0).
         srv = scanner.create_server(
-            host=reverse_host or host,
+            host=reverse_host or "127.0.0.1",
             port=reverse_port if reverse_port is not None else SCANNER_REVERSE_PORT,
             reverse_upstream=reverse_upstream,
             reverse_only=True,
@@ -201,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scanner-port", type=int, help="Bind port for forward Content Scanner proxy (default: 8888)")
     p.add_argument("--reverse-upstream", help="Start an inline Reverse Shield proxy forwarding to this http(s):// upstream URL")
     p.add_argument("--reverse-port", type=int, help="Bind port for the inline Reverse Shield proxy (default: 8090)")
-    p.add_argument("--reverse-host", help="Bind host for the inline Reverse Shield proxy (default: --host or 127.0.0.1)")
+    p.add_argument("--reverse-host", help="Bind host for the inline Reverse Shield proxy (default: 127.0.0.1)")
     p.add_argument("--no-intel", action="store_true", help="Do not expose the standalone Threat Intel API (:9097)")
     p.add_argument("--no-dashboard", action="store_true", help="Do not start the Web Dashboard (:9098)")
     p.add_argument("--lock-settings", action="store_true", help="Lock Dashboard POST /api/settings (read-only UI)")
@@ -293,8 +297,10 @@ def main(argv: list[str] | None = None) -> int:
 
             if _dash.READ_ONLY:
                 print(f"  {'Dashboard Auth':<18} LOCKED (read-only settings)")
+            elif sys.stdout.isatty() and os.environ.get("GATENX_SUPPRESS_TOKEN_STDOUT", "").strip() != "1":
+                print(f"  {'Dashboard Token':<18} {_dash.ADMIN_TOKEN}")
             else:
-                print(f"  {'Dashboard Admin':<18} http://{bind_host}:{bind_port}/?token={_dash.ADMIN_TOKEN}")
+                print(f"  {'Dashboard Auth':<18} protected by in-memory admin token (hidden in non-TTY output; set GATENX_ADMIN_TOKEN or --lock-settings)")
     print("Press Ctrl+C to stop.")
 
     stop_event = threading.Event()

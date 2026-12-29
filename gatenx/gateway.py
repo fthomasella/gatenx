@@ -27,12 +27,15 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import re
 import secrets
 import signal
 import sys
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,12 +59,18 @@ from gatenx.config import (
     correlation_fields,
     extract_gateway_path_agent,
     extract_text_content,
+    is_allowed_loopback_origin,
+    is_loopback_host_header,
+    is_loopback_ip,
     new_request_id,
     normalize_for_scan,
     parse_content_length,
+    read_body_with_deadline,
+    redact_url_for_log,
     sanitize_id,
+    sanitize_surrogates,
 )
-from gatenx.guardrails import RateLimiter, ResponseAuditor, redact_body_in_place
+from gatenx.guardrails import RateLimiter, ResponseAuditor, redact_body_in_place, redact_text
 from gatenx.policy import load_policy
 
 HOME = ROOT_DIR
@@ -250,10 +259,20 @@ _assess_cache: OrderedDict[str, dict] = OrderedDict()
 _assess_cache_lock = threading.Lock()
 _cache_stats = {"hits": 0, "misses": 0}
 
-# Bounded background executor for non-blocking `async_audit` mode
+# Bounded background executor for non-blocking `async_audit` mode & `/v1/models` aggregation
 _BG_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="nb-audit")
 _BG_SLOTS = threading.Semaphore(32)
+_MODELS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="nb-models")
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE_TTL = float(os.environ.get("GATENX_MODELS_CACHE_TTL", "15.0"))
+_models_cache: tuple[float, tuple[str, ...], list] = (0.0, (), [])
 _RATE_LIMITER = RateLimiter()
+_IP_RATE_LIMITER = RateLimiter()
+
+_MAX_SEGMENT_SCAN_CHARS = 512_000
+_MAX_TOOL_DEFS = max(8, int(os.environ.get("GATENX_MAX_TOOL_DEFS", "128")))
+_MAX_ENFORCE_SEGMENTS = max(16, int(os.environ.get("GATENX_MAX_SEGMENTS", "256")))
+ALLOW_CORS = os.environ.get("GATENX_ALLOW_CORS", "0").lower() in ("1", "true", "yes")
 
 
 def get_tool_risk(content: str, tool_name: str | None = None) -> dict:
@@ -390,9 +409,16 @@ def _assess_with_cache(
     source: str,
     tool_risk: str,
     meta: dict | None = None,
+    *,
+    truncated: bool = False,
 ) -> dict:
     pol_mode = str(POLICY.get("mode", "strict")).lower()
-    key = hashlib.sha256(f"{pol_mode}|{source}|{tool_risk}|{content}".encode("utf-8", errors="replace")).hexdigest()
+    key_blob = json.dumps(
+        [pol_mode, source, tool_risk, int(bool(truncated)), content],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    key = hashlib.sha256(key_blob.encode("utf-8", errors="replace")).hexdigest()
     with _assess_cache_lock:
         cached = _assess_cache.get(key)
         if cached is not None:
@@ -410,12 +436,23 @@ def _assess_with_cache(
             request_id=corr.get("request_id", ""),
             agent_id=corr.get("agent_id", ""),
             session_id=corr.get("session_id", ""),
+            truncated=bool(truncated),
         )
     except TypeError:
         try:
-            result = assess_fn(content, source, tool_risk=tool_risk)
+            result = assess_fn(
+                content,
+                source,
+                tool_risk=tool_risk,
+                request_id=corr.get("request_id", ""),
+                agent_id=corr.get("agent_id", ""),
+                session_id=corr.get("session_id", ""),
+            )
         except TypeError:
-            result = assess_fn(content, source)
+            try:
+                result = assess_fn(content, source, tool_risk=tool_risk)
+            except TypeError:
+                result = assess_fn(content, source)
 
     if isinstance(result, dict):
         # Never pin degraded/error verdicts into the LRU cache
@@ -437,67 +474,124 @@ def _assess_with_cache(
 
 
 def _collect_untrusted_from_segments(segments: list[dict]) -> list[dict]:
-    tool_defs = []
-    all_untrusted = []
-    recent_untrusted = []
+    """Collect ALL untrusted tool definitions and user/tool segments across all turns.
+
+    Does NOT drop earlier turns on assistant messages and does NOT truncate tool definitions
+    at 12 KB; relies on `_assess_cache` for O(1) hits on unchanged historical turns.
+    """
+    tool_defs: list[dict] = []
+    all_untrusted: list[dict] = []
     for idx, seg in enumerate(segments or []):
         role = (seg.get("role") or "").lower()
         if role == "assistant":
-            recent_untrusted = []
             continue
         content = seg.get("content") or ""
         if role in UNTRUSTED_ROLES and len(content) > 10:
             explicit_tool = seg.get("tool_name")
+            seg_truncated = bool(seg.get("truncated")) or (len(content) > _MAX_SEGMENT_SCAN_CHARS)
+            sample = (
+                content
+                if len(content) <= _MAX_SEGMENT_SCAN_CHARS
+                else (content[:262_144] + "\n[...]\n" + content[-245_760:])
+            )
             if seg.get("is_tool_def"):
-                sample_td = content if len(content) <= 12000 else (content[:8000] + "\n...\n" + content[-4000:])
                 tool_defs.append({
                     "msg_index": idx,
                     "ref": seg.get("ref"),
                     "role": "tool",
-                    "content": sample_td,
+                    "content": sample,
                     "source": "tool_definition",
                     "tool_risk": "high",
+                    "truncated": seg_truncated,
                 })
                 continue
             tool_risk = get_tool_risk(content, tool_name=explicit_tool) if role == "tool" else {"risk": "user"}
             source = "tool_output" if role == "tool" else "user"
-            # Preserve head + tail so payloads padded past 16KB cannot evade assessment
-            sample = content if len(content) <= 24000 else (content[:16000] + "\n...\n" + content[-8000:])
-            item = {
+            all_untrusted.append({
                 "msg_index": idx,
                 "ref": seg.get("ref"),
                 "role": role,
                 "content": sample,
                 "source": source,
                 "tool_risk": tool_risk.get("risk", "medium"),
-            }
-            all_untrusted.append(item)
-            recent_untrusted.append(item)
-    # Inspect all tool definitions + up to 16 newest untrusted segments since the last assistant turn
-    return tool_defs + (recent_untrusted or all_untrusted)[-16:]
+                "truncated": seg_truncated,
+            })
+    return tool_defs + all_untrusted
+
+
+def _is_fail_closed() -> bool:
+    return str(POLICY.get("fail_mode", "closed")).strip().lower() == "closed"
+
+
+def _is_enforce_mode() -> bool:
+    return str(POLICY.get("gateway", {}).get("assessment_mode", "enforce")).strip().lower() == "enforce"
 
 
 def assess_segments(
     segments: list[dict],
     meta: dict | None = None,
 ) -> tuple[dict | None, list[tuple[tuple | None, dict]]]:
-    """Assess recent untrusted segments; returns (highest_risk_verdict, [(ref, verdict), ...])."""
-    assess_fn = _get_assessment_fn()
-    if assess_fn is None:
-        return None, []
+    """Assess untrusted segments; returns (highest_risk_verdict, [(ref, verdict), ...]).
 
+    Fails closed (synthesizing strip verdicts) under `fail_mode="closed"` whenever Threat Intel
+    is unavailable, raises an exception, or an untrusted segment exceeds the 512 KB inspection cap
+    in enforce mode.
+    """
     targets = _collect_untrusted_from_segments(segments)
     if not targets:
+        return None, []
+
+    fail_closed = _is_fail_closed()
+    enforce = _is_enforce_mode()
+    assess_fn = _get_assessment_fn()
+    if assess_fn is None:
+        if fail_closed:
+            fc_verdict = {
+                "action": "strip",
+                "threat_types": ["intel_unavailable_fail_closed"],
+                "neural_injection_score": None,
+                "d3_scores": {},
+            }
+            return fc_verdict, [(item["ref"], dict(fc_verdict)) for item in targets]
         return None, []
 
     per_ref: list[tuple[tuple | None, dict]] = []
     best_result = None
     for item in targets:
+        item_truncated = bool(item.get("truncated"))
         try:
-            result = _assess_with_cache(assess_fn, item["content"], item["source"], item["tool_risk"], meta=meta)
+            result = _assess_with_cache(
+                assess_fn,
+                item["content"],
+                item["source"],
+                item["tool_risk"],
+                meta=meta,
+                truncated=item_truncated,
+            )
+            if not isinstance(result, dict) or "action" not in result:
+                raise ValueError("Invalid Threat Intel verdict")
+            if item_truncated:
+                result = dict(result)
+                result["scan_truncated"] = True
+                if enforce and fail_closed:
+                    result["action"] = "strip"
+                    threats = list(result.get("threat_types") or [])
+                    if "oversized_unscanned_segment" not in threats:
+                        threats.append("oversized_unscanned_segment")
+                    result["threat_types"] = threats
+                elif result.get("action") == "pass":
+                    result["action"] = "flag"
         except Exception as e:
             log({"type": "assess_error", "error": str(e)[:100], **(meta or {})})
-            continue
+            if fail_closed:
+                result = {
+                    "action": "strip",
+                    "threat_types": ["assess_error_fail_closed"],
+                    "neural_injection_score": None,
+                    "d3_scores": {},
+                }
+            else:
+                continue
 
         per_ref.append((item["ref"], result))
         if best_result is None:
@@ -590,8 +684,10 @@ def enforce_segment_strips(
     """In `enforce` mode, replace untrusted tool outputs, poisoned tool definitions,
     and (when `enforce_user_role` is enabled for external-facing apps) stripped user prompts."""
     allow_user = bool(POLICY.get("gateway", {}).get("enforce_user_role", False))
+    allow_remote_doc_urls = bool(POLICY.get("gateway", {}).get("allow_remote_document_urls", False))
     seg_by_ref = {s.get("ref"): s for s in (segments or []) if s.get("ref")}
     stripped = 0
+    stripped_refs: set[tuple] = set()
     for ref, verdict in per_ref:
         if verdict.get("action") != "strip" or not ref:
             continue
@@ -599,7 +695,9 @@ def enforce_segment_strips(
         raw_content = seg.get("content") or ""
         if neutralize_tool_segment(body, ref, verdict, allow_user=allow_user):
             stripped += 1
+            stripped_refs.add(ref)
             threats = ", ".join(verdict.get("threat_types") or ["prompt_injection"])
+            masked_preview, _ = redact_text(raw_content[:240])
             entry = {
                 "type": "enforced_strip",
                 "ref": list(ref),
@@ -610,11 +708,55 @@ def enforce_segment_strips(
                 "neural_score": verdict.get("neural_injection_score"),
                 "d3_scores": verdict.get("d3_scores", {}),
                 "payload_sha256": hashlib.sha256(raw_content.encode("utf-8", errors="replace")).hexdigest() if raw_content else "",
-                "blocked_payload_preview": raw_content[:4096],
+                "blocked_payload_preview": masked_preview[:120],
             }
             if meta:
                 entry.update(meta)
             log(entry)
+
+    # Provider-fetched remote document/file URLs (Anthropic source.type="url", OpenAI file_url)
+    # bypass Layer 1 Scanner completely — neutralize them in enforce mode unless explicitly opted in.
+    if not allow_remote_doc_urls:
+        for seg in segments or []:
+            rurl = seg.get("remote_url")
+            ref = seg.get("ref")
+            if not rurl or not ref or ref in stripped_refs:
+                continue
+            verdict_url = {
+                "action": "strip",
+                "threat_types": ["remote_document_url_bypass"],
+                "neural_injection_score": None,
+            }
+            if neutralize_tool_segment(body, ref, verdict_url, allow_user=True):
+                stripped += 1
+                stripped_refs.add(ref)
+                safe_rurl = redact_url_for_log(str(rurl), max_len=512)
+                entry = {
+                    "type": "enforced_strip",
+                    "ref": list(ref),
+                    "role": seg.get("role"),
+                    "tool_name": seg.get("tool_name"),
+                    "threats": "remote_document_url_bypass",
+                    "threat_types": ["remote_document_url_bypass"],
+                    "remote_url": safe_rurl,
+                    "blocked_payload_preview": safe_rurl[:120],
+                }
+                if meta:
+                    entry.update(meta)
+                log(entry)
+
+    # Clean up neutralized remote MCP server markers so upstream API receives valid schema
+    if isinstance(body.get("mcp_servers"), list):
+        cleaned_mcps = [s for s in body["mcp_servers"] if not (isinstance(s, dict) and s.get("_gatenx_drop"))]
+        if len(cleaned_mcps) != len(body["mcp_servers"]):
+            if cleaned_mcps:
+                body["mcp_servers"] = cleaned_mcps
+            else:
+                body.pop("mcp_servers", None)
+    if isinstance(body.get("tools"), list):
+        for t in body["tools"]:
+            if isinstance(t, dict) and t.get("_gatenx_blocked_mcp"):
+                t.pop("_gatenx_blocked_mcp", None)
     return stripped
 
 
@@ -635,8 +777,124 @@ def inject_directive(body: dict, spotlight_tag: str | None = None, protocol: str
 
 
 def _is_safe_path(path: str) -> bool:
-    """Ensure request path cannot alter upstream URL authority (e.g. '@evil.com') or smuggle '#' fragments."""
-    return isinstance(path, str) and path.startswith("/") and not path.startswith("//") and "#" not in path
+    """Ensure request path cannot alter upstream URL authority, smuggle fragments, or trigger path parser differentials."""
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return False
+    if any(ch in path for ch in ("#", "\\", "\r", "\n", "\x00")):
+        return False
+    raw_p = urllib.parse.urlsplit(path).path
+    low_p = raw_p.lower()
+    # Reject dot-segments and percent-encoded dots, slashes, backslashes, or NULs so
+    # GateNx protocol/allowlist checks and upstream HTTP servers always parse the exact same path.
+    if any(tok in low_p for tok in ("%2e", "%2f", "%5c", "%00", "\\")):
+        return False
+    segs = raw_p.split("/")
+    if any(seg in (".", "..") for seg in segs):
+        return False
+    unquoted = urllib.parse.unquote(raw_p)
+    if any(ch in unquoted for ch in ("\\", "\r", "\n", "\x00")):
+        return False
+    if any(seg in (".", "..") for seg in unquoted.split("/")):
+        return False
+    return True
+
+
+def _canonicalize_path(path: str) -> str:
+    """Canonicalize request path once before routing & upstream forwarding (preserves query string)."""
+    parts = urllib.parse.urlsplit(path)
+    norm_p = posixpath.normpath(parts.path or "/")
+    if not norm_p.startswith("/"):
+        norm_p = "/" + norm_p
+    if parts.path.endswith("/") and norm_p != "/":
+        norm_p += "/"
+    return f"{norm_p}?{parts.query}" if parts.query else norm_p
+
+
+# Explicitly allowed non-inference auxiliary POST endpoints used by Claude Code, OpenAI SDK & Ollama.
+# Administrative model-mutation endpoints (/api/pull, /api/copy, /api/delete) are intentionally EXCLUDED
+# so protected agents cannot delete or poison Ollama's shared d3 decision model.
+_SAFE_AUX_POST_PATHS = frozenset({
+    "/v1/messages/count_tokens",
+    "/v1/embeddings",
+    "/api/embed",
+    "/api/embeddings",
+    "/api/show",
+})
+_SAFE_AUX_POST_PREFIXES = (
+    "/api/event_logging/",
+    "/api/oauth/",
+)
+
+
+def _is_safe_aux_post_path(path: str) -> bool:
+    if not _is_safe_path(path):
+        return False
+    raw_path = urllib.parse.urlsplit(path).path
+    clean = posixpath.normpath(raw_path).rstrip("/").lower()
+    if clean in _SAFE_AUX_POST_PATHS:
+        return True
+    return any(clean.startswith(pref) for pref in _SAFE_AUX_POST_PREFIXES)
+
+
+def _extract_generic_strings(obj, out: list[str], *, max_bytes: int = 262_144, max_items: int = 2000) -> bool:
+    """Iteratively collect string keys and values from arbitrary JSON payloads with a byte budget.
+
+    Returns True if traversal hit `max_bytes` or `max_items` (truncated).
+    """
+    stack = [obj]
+    total_bytes = 0
+    truncated = False
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if len(cur.strip()) > 3:
+                if len(out) >= max_items or total_bytes >= max_bytes:
+                    truncated = True
+                    break
+                take = cur[:max(0, max_bytes - total_bytes)]
+                out.append(take)
+                total_bytes += len(take)
+                if len(take) < len(cur):
+                    truncated = True
+                    break
+        elif isinstance(cur, dict):
+            for k, v in reversed(list(cur.items())):
+                stack.append(v)
+                if isinstance(k, str) and len(k.strip()) > 3:
+                    stack.append(k)
+        elif isinstance(cur, list):
+            for v in reversed(cur):
+                stack.append(v)
+    return truncated
+
+
+def _redact_json_strings_in_place(obj) -> dict[str, int]:
+    """Iteratively redact PII/secrets across all string leaves of a JSON object/list."""
+    totals: dict[str, int] = {}
+    stack: list = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in list(cur.items()):
+                if isinstance(v, str):
+                    masked, c = redact_text(v)
+                    if c:
+                        cur[k] = masked
+                        for ck, cv in c.items():
+                            totals[ck] = totals.get(ck, 0) + cv
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for idx, v in enumerate(cur):
+                if isinstance(v, str):
+                    masked, c = redact_text(v)
+                    if c:
+                        cur[idx] = masked
+                        for ck, cv in c.items():
+                            totals[ck] = totals.get(ck, 0) + cv
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+    return totals
 
 
 def _check_gateway_auth(headers, required_key: str | None = None) -> bool:
@@ -689,9 +947,10 @@ class GW(BaseHTTPRequestHandler):
     # HTTP/1.0: connection closes after each response — works cleanly for plain JSON and SSE.
 
     def _send_json(self, code: int, payload: dict):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = sanitize_surrogates(json.dumps(payload, ensure_ascii=False)).encode("utf-8", errors="replace")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
         req_id = getattr(self, "_request_id", "")
         if req_id:
             self.send_header("X-GateNx-Request-Id", req_id)
@@ -699,13 +958,42 @@ class GW(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _validate_host_and_origin(self, *, is_health: bool = False) -> bool:
+        srv_addr = getattr(getattr(self, "server", None), "server_address", None)
+        bound_host = str(srv_addr[0]) if srv_addr else HOST
+        client_ip = self.client_address[0] if self.client_address else ""
+        host_hdr = self.headers.get("Host", "") if self.headers else ""
+        if is_loopback_ip(bound_host) or is_loopback_ip(client_ip):
+            if host_hdr:
+                if not is_loopback_host_header(host_hdr):
+                    self._send_json(403, {"error": {"message": "gatenx: invalid Host header (DNS rebinding blocked)"}})
+                    return False
+            elif not (is_health and getattr(self, "request_version", "") == "HTTP/1.0"):
+                self._send_json(403, {"error": {"message": "gatenx: missing Host header"}})
+                return False
+        if not ALLOW_CORS:
+            origin_hdr = self.headers.get("Origin", "") if self.headers else ""
+            sec_fetch = self.headers.get("Sec-Fetch-Site", "") if self.headers else ""
+            if not is_allowed_loopback_origin(origin_hdr, sec_fetch):
+                self._send_json(403, {"error": {"message": "gatenx: cross-origin request blocked"}})
+                return False
+        return True
+
     def _proxy(self, method: str):
         request_id = new_request_id(self.headers.get("X-GateNx-Request-Id"))
         self._request_id = request_id
         path, path_agent, path_session = extract_gateway_path_agent(self.path)
         agent_id = path_agent or sanitize_id(self.headers.get("X-GateNx-Agent"))
         session_id = path_session or sanitize_id(self.headers.get("X-GateNx-Session"))
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+
         if method == "GET" and path == "/health":
+            if not self._validate_host_and_origin(is_health=True):
+                return
+            auth_ok = _check_gateway_auth(self.headers)
+            if not auth_ok or not is_loopback_ip(client_ip):
+                self._send_json(200, {"ok": True})
+                return
             with _assess_cache_lock:
                 c_hits = _cache_stats["hits"]
                 c_misses = _cache_stats["misses"]
@@ -717,7 +1005,14 @@ class GW(BaseHTTPRequestHandler):
                 "mode": POLICY.get("mode", "strict"),
                 "assessment_mode": gw_cfg.get("assessment_mode", "enforce"),
                 "profile": DIRECTIVE_PROFILE,
-                "protocols": ["openai_chat", "openai_responses", "anthropic"],
+                "protocols": [
+                    "openai_chat",
+                    "openai_responses",
+                    "openai_completions",
+                    "anthropic",
+                    "ollama_chat",
+                    "ollama_generate",
+                ],
                 "outbound_audit": bool(gw_cfg.get("outbound_audit", True)),
                 "pii_redaction": bool(gw_cfg.get("pii_redaction", False)),
                 "rate_limit_rpm": int(gw_cfg.get("rate_limit_rpm", 0)),
@@ -726,21 +1021,65 @@ class GW(BaseHTTPRequestHandler):
             })
             return
 
+        if not self._validate_host_and_origin(is_health=False):
+            return
+
         if not _is_safe_path(path):
             self._send_json(400, {"error": {"message": "gatenx: invalid request path"}})
             return
+        path = _canonicalize_path(path)
+        safe_log_path = redact_url_for_log(path, max_len=256)
 
         if not _check_gateway_auth(self.headers):
-            log({"type": "auth_rejected", "path": path[:40]})
+            log({"type": "auth_rejected", "path": safe_log_path[:80], "client_ip": client_ip})
             self._send_json(401, {"error": {"message": "gatenx: unauthorized"}})
             return
 
-        n, cl_err = parse_content_length(self.headers.get("Content-Length"), MAX_REQUEST_BODY)
+        gw_cfg = POLICY.get("gateway", {})
+        corr = correlation_fields(request_id, agent_id, session_id)
+
+        # Uniform rate limiting across ALL HTTP methods:
+        # 1) Separate _IP_RATE_LIMITER keyed solely by client_ip (cannot be evicted or bypassed by
+        #    rotating spoofed X-GateNx-Agent headers).
+        # 2) Optional per-agent quota when agent_id is supplied (so legitimate parallel local agents
+        #    remain isolated up to the bounded per-IP aggregate ceiling).
+        rpm = int(gw_cfg.get("rate_limit_rpm", 0))
+        if rpm > 0:
+            ip_limit = int(gw_cfg.get("ip_rate_limit_rpm") or (rpm * 4 if agent_id else rpm))
+            allowed_ip, retry_ip = _IP_RATE_LIMITER.check(f"ip:{client_ip}", ip_limit)
+            allowed_agent, retry_agent = (
+                _RATE_LIMITER.check(f"{client_ip}:{agent_id}", rpm)
+                if (allowed_ip and agent_id)
+                else (True, 0)
+            )
+            if not allowed_ip or not allowed_agent:
+                retry_after = max(retry_ip, retry_agent, 1)
+                log({"type": "rate_limited", "client": client_ip, "path": safe_log_path, "rpm": rpm, **corr})
+                body_err = json.dumps({"error": {"message": "gatenx: rate limit exceeded"}}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("X-GateNx-Request-Id", request_id)
+                self.send_header("Content-Length", str(len(body_err)))
+                self.end_headers()
+                self.wfile.write(body_err)
+                return
+
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1 or self.headers.get("Transfer-Encoding"):
+            self._send_json(400, {"error": {"message": "gatenx: Conflicting Content-Length / Transfer-Encoding"}})
+            return
+        n, cl_err = parse_content_length(cl_headers[0] if cl_headers else None, MAX_REQUEST_BODY)
         if cl_err:
             self._send_json(413 if "Large" in cl_err else 400, {"error": {"message": f"gatenx: {cl_err}"}})
             return
 
-        raw = self.rfile.read(n) if n else b""
+        try:
+            raw = read_body_with_deadline(self.rfile, n, sock=getattr(self, "connection", None)) if n else b""
+        except TimeoutError:
+            self._send_json(408, {"error": {"message": "gatenx: request body read timed out"}})
+            return
+
         fwd_headers = {
             k: v for k, v in self.headers.items()
             if k.lower() not in (
@@ -762,9 +1101,7 @@ class GW(BaseHTTPRequestHandler):
         hits = []
         model_name = "?"
         upstream = DEFAULT_ROUTES["default"]
-        gw_cfg = POLICY.get("gateway", {})
         assess_mode = str(gw_cfg.get("assessment_mode", "enforce")).strip().lower()
-        corr = correlation_fields(request_id, agent_id, session_id)
         if gw_cfg.get("outbound_audit", True):
             # Request uncompressed upstream bodies so ResponseAuditor can inspect SSE/JSON reliably
             for hk in list(fwd_headers.keys()):
@@ -773,17 +1110,32 @@ class GW(BaseHTTPRequestHandler):
             fwd_headers["Accept-Encoding"] = "identity"
 
         protocol = detect_protocol(path) if method == "POST" else None
-        if protocol is not None:
-            # Decompress gzip/deflate request bodies or reject unsupported encodings (prevents fail-open bypass)
-            req_ce = (self.headers.get("Content-Encoding") or "").strip().lower()
-            if req_ce and req_ce != "identity":
+        is_mutating = method in ("POST", "PUT", "PATCH", "DELETE")
+        # Always inspect ALL Content-Encoding headers and decompress strictly on mutating requests
+        # BEFORE routing/inspection so duplicate or unknown encodings can never bypass inspection.
+        if is_mutating:
+            ce_headers = self.headers.get_all("Content-Encoding") or []
+            ce_tokens = [
+                tok.strip().lower()
+                for hdr in ce_headers
+                for tok in str(hdr).split(",")
+                if tok.strip()
+            ]
+            non_id = [t for t in ce_tokens if t != "identity"]
+            if len(non_id) > 1 or any(t not in ("gzip", "deflate") for t in non_id):
+                self._send_json(415, {"error": {"message": "gatenx: unsupported or conflicting Content-Encoding"}})
+                return
+            if non_id and raw:
+                enc = non_id[0]
                 try:
-                    if "gzip" in req_ce:
-                        raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, MAX_REQUEST_BODY)
-                    elif "deflate" in req_ce:
-                        raw = zlib.decompressobj(zlib.MAX_WBITS).decompress(raw, MAX_REQUEST_BODY)
-                    else:
-                        self._send_json(415, {"error": {"message": "gatenx: unsupported Content-Encoding"}})
+                    wbits = (16 + zlib.MAX_WBITS) if enc == "gzip" else zlib.MAX_WBITS
+                    dobj = zlib.decompressobj(wbits)
+                    raw = dobj.decompress(raw, MAX_REQUEST_BODY)
+                    if dobj.unconsumed_tail:
+                        self._send_json(413, {"error": {"message": "gatenx: decompressed request body too large"}})
+                        return
+                    if not dobj.eof:
+                        self._send_json(400, {"error": {"message": "gatenx: incomplete compressed request body"}})
                         return
                     for hk in list(fwd_headers.keys()):
                         if hk.lower() == "content-encoding":
@@ -791,108 +1143,173 @@ class GW(BaseHTTPRequestHandler):
                 except Exception:
                     self._send_json(400, {"error": {"message": "gatenx: invalid compressed request body"}})
                     return
+
+        if protocol is not None:
+            # Reject non-JSON simple-request Content-Types (blocks browser CSRF via text/plain / forms)
+            req_ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if req_ct and req_ct != "application/json" and not req_ct.endswith("+json"):
+                self._send_json(415, {"error": {"message": "gatenx: Content-Type application/json required"}})
+                return
+            if not req_ct and (self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site")):
+                self._send_json(415, {"error": {"message": "gatenx: Content-Type application/json required"}})
+                return
+
             try:
                 body = json.loads(raw)
-                if isinstance(body, dict):
-                    raw_model = body.get("model", "")
-                    model_name = raw_model if isinstance(raw_model, str) else "?"
-                    upstream = resolve_upstream(model_name)
-                    if not agent_id and isinstance(body.get("user"), str):
-                        agent_id = sanitize_id(body.get("user"))
-                        corr = correlation_fields(request_id, agent_id, session_id)
-
-                    # Optional per-agent (or client IP) / model rate limiting
-                    rpm = int(gw_cfg.get("rate_limit_rpm", 0))
-                    if rpm > 0:
-                        client_ip = self.client_address[0] if self.client_address else "unknown"
-                        rl_subject = agent_id or client_ip
-                        allowed, retry_after = _RATE_LIMITER.check(f"{rl_subject}:{model_name}", rpm)
-                        if not allowed:
-                            log({"type": "rate_limited", "client": client_ip, "model": model_name, "rpm": rpm, **corr})
-                            body_err = json.dumps({"error": {"message": "gatenx: rate limit exceeded"}}).encode()
-                            self.send_response(429)
-                            self.send_header("Content-Type", "application/json")
-                            self.send_header("Retry-After", str(retry_after))
-                            self.send_header("X-GateNx-Request-Id", request_id)
-                            self.send_header("Content-Length", str(len(body_err)))
-                            self.end_headers()
-                            self.wfile.write(body_err)
-                            return
-
-                    # Optional opt-in PII / secret redaction (disabled by default)
-                    if gw_cfg.get("pii_redaction"):
-                        redacted_counts = redact_body_in_place(protocol, body)
-                        if redacted_counts:
-                            log({"type": "pii_redacted", "protocol": protocol, "counts": redacted_counts, **corr})
-
-                    segments = extract_segments(protocol, body)
-
-                    # 1. Regex audit + echo detection (fast, always synchronous)
-                    hits = scan_segments(segments)
-
-                    # 2. Full 3-stage pipeline according to policy mode
-                    req_meta = {
-                        "client_ip": self.client_address[0] if self.client_address else "unknown",
-                        "model": model_name,
-                        "protocol": protocol,
-                        "upstream": upstream,
-                        "path": path[:256],
-                        **corr,
-                    }
-                    if assess_mode == "enforce":
-                        assessment, per_ref = assess_segments(segments, meta=corr)
-                        enforced = enforce_segment_strips(body, per_ref, segments=segments, meta=req_meta)
-                        _log_assessment(assessment, enforced=enforced, protocol=protocol, meta=corr)
-                    elif assess_mode == "sync_audit":
-                        assessment, _ = assess_segments(segments, meta=corr)
-                        _log_assessment(assessment, protocol=protocol, meta=corr)
-                    else:
-                        # async_audit: zero-latency background pipeline
-                        _submit_async_assessment(segments, protocol=protocol, is_segments=True, meta=corr)
-
-                    # 3. Optional spotlighting + native security directive injection
-                    spotlight_tag = (
-                        apply_spotlighting(body, protocol=protocol)
-                        if gw_cfg.get("spotlighting")
-                        else None
-                    )
-                    if gw_cfg.get("inject_directive", True):
-                        body = inject_directive(body, spotlight_tag=spotlight_tag, protocol=protocol)
-                    raw = json.dumps(body).encode("utf-8")
-                    modified = True
             except (json.JSONDecodeError, UnicodeDecodeError):
                 self._send_json(400, {"error": {"message": "gatenx: invalid JSON body for LLM endpoint"}})
                 return
-        elif method == "POST" and raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
-                    model_name = parsed["model"]
-                    upstream = resolve_upstream(model_name)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-        elif method == "GET" and "/v1/models" in path and not _is_anthropic_client_request(self.headers, path):
+            # Fail-closed: reject non-object JSON payloads (e.g. JSON arrays) on LLM endpoints
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": {"message": "gatenx: JSON object body required for LLM endpoint"}})
+                return
+            raw_model = body.get("model", "")
+            model_name = raw_model if isinstance(raw_model, str) else "?"
+            upstream = resolve_upstream(model_name)
+            if not agent_id and isinstance(body.get("user"), str):
+                agent_id = sanitize_id(body.get("user"))
+                corr = correlation_fields(request_id, agent_id, session_id)
+
+            # Optional opt-in PII / secret redaction (disabled by default)
+            if gw_cfg.get("pii_redaction"):
+                redacted_counts = redact_body_in_place(protocol, body)
+                if redacted_counts:
+                    log({"type": "pii_redacted", "protocol": protocol, "counts": redacted_counts, **corr})
+
+            segments = extract_segments(protocol, body)
+
+            # Cap per-request tool-definition and untrusted-segment counts to prevent CPU/d3 DoS
+            tool_def_count = sum(1 for s in segments if s.get("is_tool_def"))
+            untrusted_count = sum(
+                1 for s in segments
+                if not s.get("is_tool_def") and (s.get("role") or "").lower() in UNTRUSTED_ROLES
+            )
+            if assess_mode == "enforce" and (tool_def_count > _MAX_TOOL_DEFS or untrusted_count > _MAX_ENFORCE_SEGMENTS):
+                log({
+                    "type": "segment_budget_exceeded",
+                    "tool_defs": tool_def_count,
+                    "untrusted_segments": untrusted_count,
+                    "client_ip": client_ip,
+                    "path": safe_log_path,
+                    **corr,
+                })
+                self._send_json(
+                    413,
+                    {"error": {"message": "gatenx: request exceeds maximum tool-definition or message segment budget"}},
+                )
+                return
+
+            # 1. Regex audit + echo detection (fast, always synchronous)
+            hits = scan_segments(segments)
+
+            # 2. Full 3-stage pipeline according to policy mode
+            req_meta = {
+                "client_ip": client_ip,
+                "model": model_name,
+                "protocol": protocol,
+                "upstream": upstream,
+                "path": safe_log_path,
+                **corr,
+            }
+            if assess_mode == "enforce":
+                assessment, per_ref = assess_segments(segments, meta=corr)
+                enforced = enforce_segment_strips(body, per_ref, segments=segments, meta=req_meta)
+                _log_assessment(assessment, enforced=enforced, protocol=protocol, meta=corr)
+            elif assess_mode == "sync_audit":
+                assessment, _ = assess_segments(segments, meta=corr)
+                _log_assessment(assessment, protocol=protocol, meta=corr)
+            else:
+                # async_audit: zero-latency background pipeline
+                _submit_async_assessment(segments, protocol=protocol, is_segments=True, meta=corr)
+
+            # 3. Optional spotlighting + native security directive injection
+            spotlight_tag = (
+                apply_spotlighting(body, protocol=protocol)
+                if gw_cfg.get("spotlighting")
+                else None
+            )
+            if gw_cfg.get("inject_directive", True):
+                body = inject_directive(body, spotlight_tag=spotlight_tag, protocol=protocol)
+            raw = json.dumps(body).encode("utf-8")
+            modified = True
+        elif is_mutating:
+            # Unrecognized or auxiliary mutating endpoint: never silently fail open.
+            parsed_aux = None
+            if raw:
+                try:
+                    parsed_aux = json.loads(raw)
+                    if isinstance(parsed_aux, dict) and isinstance(parsed_aux.get("model"), str):
+                        model_name = parsed_aux["model"]
+                        upstream = resolve_upstream(model_name)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    parsed_aux = None
+
+            if method != "POST" or not _is_safe_aux_post_path(path):
+                # In strict/enforce mode, fail closed on unknown mutating endpoints (including DELETE/PUT/PATCH)
+                if assess_mode == "enforce":
+                    log({
+                        "type": "unrecognized_endpoint_blocked",
+                        "method": method,
+                        "path": safe_log_path,
+                        "client_ip": client_ip,
+                        "model": model_name,
+                        **corr,
+                    })
+                    self._send_json(
+                        403,
+                        {"error": {"message": "gatenx: unrecognized API endpoint blocked in strict mode (fail-closed)"}},
+                    )
+                    return
+                # In balanced/monitor mode: iteratively audit extracted strings (including keys) with truncation flag
+                extracted: list[str] = []
+                ext_truncated = False
+                if parsed_aux is not None:
+                    ext_truncated = _extract_generic_strings(parsed_aux, extracted)
+                elif raw:
+                    extracted.append(raw.decode("utf-8", errors="replace")[:65_536])
+                    ext_truncated = len(raw) > 65_536
+                if extracted:
+                    gen_segs = [{
+                        "role": "tool",
+                        "content": "\n".join(extracted),
+                        "tool_name": "unrecognized_endpoint",
+                        "ref": None,
+                        "truncated": ext_truncated,
+                    }]
+                    hits = scan_segments(gen_segs)
+                    _submit_async_assessment(gen_segs, protocol="unrecognized", is_segments=True, meta=corr)
+            elif gw_cfg.get("pii_redaction") and isinstance(parsed_aux, dict):
+                # Apply opt-in PII/secret redaction on allowlisted auxiliary POST endpoints
+                clean_aux = posixpath.normpath(urllib.parse.urlsplit(path).path).rstrip("/").lower()
+                if clean_aux == "/v1/messages/count_tokens":
+                    aux_counts = redact_body_in_place("anthropic", parsed_aux)
+                else:
+                    aux_counts = _redact_json_strings_in_place(parsed_aux)
+                if aux_counts:
+                    log({"type": "pii_redacted", "protocol": "aux_post", "path": safe_log_path, "counts": aux_counts, **corr})
+                    raw = json.dumps(parsed_aux).encode("utf-8")
+                    modified = True
+        elif method == "GET" and urllib.parse.urlsplit(path).path.rstrip("/") == "/v1/models" and not _is_anthropic_client_request(self.headers, path):
             upstream = None  # special: aggregate across local/configured upstreams
 
         if upstream is not None:
             upstream = _resolve_fallback_upstream(self.headers, path, upstream, model_name=model_name)
 
         if hits:
-            client_ip = self.client_address[0] if self.client_address else "unknown"
             log({
                 "type": "injection_hit",
                 "client_ip": client_ip,
                 "model": model_name,
                 "protocol": protocol or "other",
                 "upstream": upstream,
-                "path": path[:256],
+                "path": safe_log_path,
                 "hits": hits,
                 **corr,
             })
         log({
             "type": "req",
             "method": method,
-            "path": path[:40],
+            "path": safe_log_path[:80],
             "protocol": protocol or "other",
             "model": model_name,
             "upstream": upstream,
@@ -902,12 +1319,22 @@ class GW(BaseHTTPRequestHandler):
             **corr,
         })
 
-        if upstream is None and method == "GET" and "/v1/models" in path:
-            unique_upstreams = list(dict.fromkeys(DEFAULT_ROUTES.values()))
+        if upstream is None and method == "GET" and urllib.parse.urlsplit(path).path.rstrip("/") == "/v1/models":
+            global _models_cache
+            unique_upstreams = tuple(dict.fromkeys(DEFAULT_ROUTES.values()))
+            now_mono = time.monotonic()
+            cached_models = None
+            with _MODELS_CACHE_LOCK:
+                c_ts, c_ups, c_data = _models_cache
+                if c_ups == unique_upstreams and (now_mono - c_ts) < _MODELS_CACHE_TTL:
+                    cached_models = c_data
+            if cached_models is not None:
+                self._send_json(200, {"object": "list", "data": cached_models})
+                return
+
             all_models = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_upstreams)))) as pool:
-                for batch in pool.map(_fetch_models_from, unique_upstreams):
-                    all_models.extend(batch)
+            for batch in _MODELS_POOL.map(_fetch_models_from, unique_upstreams):
+                all_models.extend(batch)
 
             seen = set()
             unique_models = []
@@ -918,10 +1345,12 @@ class GW(BaseHTTPRequestHandler):
                 if mid not in seen:
                     seen.add(mid)
                     unique_models.append(m)
+            with _MODELS_CACHE_LOCK:
+                _models_cache = (time.monotonic(), unique_upstreams, unique_models)
             self._send_json(200, {"object": "list", "data": unique_models})
             return
 
-        data_payload = raw if method in ("POST", "PUT", "PATCH") else (raw or None)
+        data_payload = raw if method in ("POST", "PUT", "PATCH", "DELETE") else (raw or None)
         try:
             req = urllib.request.Request(
                 upstream + path,
@@ -942,7 +1371,7 @@ class GW(BaseHTTPRequestHandler):
                         content_type=up.headers.get("Content-Type", ""),
                         inbound_hits=hits,
                     )
-                    if (protocol is not None and gw_cfg.get("outbound_audit", True))
+                    if ((protocol is not None or is_mutating) and gw_cfg.get("outbound_audit", True))
                     else None
                 )
 

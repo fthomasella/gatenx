@@ -245,6 +245,70 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def apply_env_overrides(policy: dict[str, Any]) -> dict[str, Any]:
+    """Apply explicit environment variable overrides with highest precedence over preset/file/settings."""
+    profile_env = os.environ.get("GATENX_PROFILE", "").strip().lower()
+    if profile_env in ("generic", "pentest"):
+        policy["profile"] = profile_env
+
+    gw_mode_env = os.environ.get("GATENX_GW_MODE", "").strip().lower()
+    if gw_mode_env in ("async_audit", "sync_audit", "enforce"):
+        policy.setdefault("gateway", {})["assessment_mode"] = gw_mode_env
+
+    spotlight_env = os.environ.get("GATENX_SPOTLIGHT", "").strip().lower()
+    if spotlight_env in ("1", "true", "yes"):
+        policy.setdefault("gateway", {})["spotlighting"] = True
+    elif spotlight_env in ("0", "false", "no"):
+        policy.setdefault("gateway", {})["spotlighting"] = False
+
+    bypass_env = os.environ.get("SCANNER_BYPASS_DOMAINS", "").strip()
+    if bypass_env:
+        extra = [d.strip().lower() for d in bypass_env.split(",") if d.strip()]
+        policy.setdefault("scanner", {})["bypass_domains"] = list(
+            dict.fromkeys([d.lower() for d in policy["scanner"].get("bypass_domains", [])] + extra)
+        )
+
+    use_intel_env = os.environ.get("SCANNER_USE_INTEL", "").strip().lower()
+    if use_intel_env in ("0", "false", "no"):
+        policy.setdefault("scanner", {})["use_intel"] = False
+    elif use_intel_env in ("1", "true", "yes"):
+        policy.setdefault("scanner", {})["use_intel"] = True
+
+    pii_env = os.environ.get("GATENX_REDACT_PII", "").strip().lower()
+    if pii_env in ("1", "true", "yes"):
+        policy.setdefault("gateway", {})["pii_redaction"] = True
+    elif pii_env in ("0", "false", "no"):
+        policy.setdefault("gateway", {})["pii_redaction"] = False
+
+    rpm_env = os.environ.get("GATENX_RPM", "").strip()
+    if rpm_env:
+        try:
+            policy.setdefault("gateway", {})["rate_limit_rpm"] = max(0, int(rpm_env))
+        except ValueError:
+            pass
+
+    enforce_user_env = os.environ.get("GATENX_ENFORCE_USER", "").strip().lower()
+    if enforce_user_env in ("1", "true", "yes"):
+        policy.setdefault("gateway", {})["enforce_user_role"] = True
+    elif enforce_user_env in ("0", "false", "no"):
+        policy.setdefault("gateway", {})["enforce_user_role"] = False
+
+    fast_path_env = os.environ.get("GATENX_FAST_PATH", "").strip()
+    if fast_path_env:
+        try:
+            policy.setdefault("intel", {})["fast_path_threshold"] = max(0.0, float(fast_path_env))
+        except ValueError:
+            pass
+
+    artifact_env = os.environ.get("SCANNER_ARTIFACT_SHIELD", "").strip().lower()
+    if artifact_env in ("0", "false", "no", "off"):
+        policy.setdefault("scanner", {}).setdefault("artifact_shield", {})["enabled"] = False
+    elif artifact_env in ("1", "true", "yes", "on"):
+        policy.setdefault("scanner", {}).setdefault("artifact_shield", {})["enabled"] = True
+
+    return policy
+
+
 def load_policy(
     mode: str | None = None,
     policy_path: str | Path | None = None,
@@ -267,65 +331,4 @@ def load_policy(
 
     policy = _deep_merge(PRESETS[effective_mode], file_data)
     policy["mode"] = effective_mode
-
-    # Explicit environment overrides (highest precedence)
-    profile_env = os.environ.get("GATENX_PROFILE", "").strip().lower()
-    if profile_env:
-        policy["profile"] = profile_env
-
-    gw_mode_env = os.environ.get("GATENX_GW_MODE", "").strip().lower()
-    if gw_mode_env in ("async_audit", "sync_audit", "enforce"):
-        policy["gateway"]["assessment_mode"] = gw_mode_env
-
-    spotlight_env = os.environ.get("GATENX_SPOTLIGHT", "").strip().lower()
-    if spotlight_env in ("1", "true", "yes"):
-        policy["gateway"]["spotlighting"] = True
-    elif spotlight_env in ("0", "false", "no"):
-        policy["gateway"]["spotlighting"] = False
-
-    bypass_env = os.environ.get("SCANNER_BYPASS_DOMAINS", "").strip()
-    if bypass_env:
-        extra = [d.strip().lower() for d in bypass_env.split(",") if d.strip()]
-        policy["scanner"]["bypass_domains"] = list(
-            dict.fromkeys([d.lower() for d in policy["scanner"].get("bypass_domains", [])] + extra)
-        )
-
-    use_intel_env = os.environ.get("SCANNER_USE_INTEL", "").strip().lower()
-    if use_intel_env in ("0", "false", "no"):
-        policy["scanner"]["use_intel"] = False
-    elif use_intel_env in ("1", "true", "yes"):
-        policy["scanner"]["use_intel"] = True
-
-    pii_env = os.environ.get("GATENX_REDACT_PII", "").strip().lower()
-    if pii_env in ("1", "true", "yes"):
-        policy["gateway"]["pii_redaction"] = True
-    elif pii_env in ("0", "false", "no"):
-        policy["gateway"]["pii_redaction"] = False
-
-    rpm_env = os.environ.get("GATENX_RPM", "").strip()
-    if rpm_env:
-        try:
-            policy["gateway"]["rate_limit_rpm"] = max(0, int(rpm_env))
-        except ValueError:
-            pass
-
-    enforce_user_env = os.environ.get("GATENX_ENFORCE_USER", "").strip().lower()
-    if enforce_user_env in ("1", "true", "yes"):
-        policy["gateway"]["enforce_user_role"] = True
-    elif enforce_user_env in ("0", "false", "no"):
-        policy["gateway"]["enforce_user_role"] = False
-
-    fast_path_env = os.environ.get("GATENX_FAST_PATH", "").strip()
-    if fast_path_env:
-        try:
-            policy["intel"]["fast_path_threshold"] = max(0.0, float(fast_path_env))
-        except ValueError:
-            pass
-
-    artifact_env = os.environ.get("SCANNER_ARTIFACT_SHIELD", "").strip().lower()
-    if artifact_env in ("0", "false", "no", "off"):
-        policy["scanner"].setdefault("artifact_shield", {})["enabled"] = False
-    elif artifact_env in ("1", "true", "yes", "on"):
-        policy["scanner"].setdefault("artifact_shield", {})["enabled"] = True
-
-    return policy
+    return apply_env_overrides(policy)

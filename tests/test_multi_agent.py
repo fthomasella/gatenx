@@ -340,13 +340,22 @@ class TestDashboardMultiAgentFilterAndExport(unittest.TestCase):
                 summary = dashboard.collect()
                 self.assertEqual(summary["metrics"]["agents"], {"glm-5.4": 3, "deepseek-v4.1": 2})
 
-                with opener.open(f"http://127.0.0.1:{port}/api/export?format=json&agent=glm-5.4", timeout=5) as r:
+                auth_hdrs = {"X-GateNx-Admin-Token": dashboard.get_admin_token()}
+                req_j = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/export?format=json&agent=glm-5.4",
+                    headers=auth_hdrs,
+                )
+                with opener.open(req_j, timeout=5) as r:
                     bundle = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(bundle["filters"]["agent"], "glm-5.4")
                 self.assertEqual(bundle["count"], 2)  # artifact_blocked + intel assess
                 self.assertTrue(all(ev["agent_id"] == "glm-5.4" for ev in bundle["events"]))
 
-                with opener.open(f"http://127.0.0.1:{port}/api/export?format=csv&agent=deepseek-v4.1", timeout=5) as r:
+                req_c = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/export?format=csv&agent=deepseek-v4.1",
+                    headers=auth_hdrs,
+                )
+                with opener.open(req_c, timeout=5) as r:
                     rows = list(csv.DictReader(io.StringIO(r.read().decode("utf-8"))))
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["agent_id"], "deepseek-v4.1")

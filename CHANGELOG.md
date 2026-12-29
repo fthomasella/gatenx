@@ -2,6 +2,45 @@
 
 All notable changes to GateNx are documented in this file.
 
+## [0.3.1] — 2026-12-29
+
+Comprehensive security hardening release across every GateNx layer (zero new core dependencies; 100% Python stdlib core) backed by a formal [THREAT-MODEL.md](THREAT-MODEL.md) and three new end-to-end hardening test suites (`test_wave1_e2e.py`, `test_wave2_e2e.py`, `test_wave3_e2e.py`).
+
+### Control Plane, Network Isolation & Denial-of-Service Hardening (`gatenx.config`, `gatenx.dashboard`, `gatenx.scanner`, `gatenx.gateway`, `gatenx.intel`, `gatenx.wizard`, `gatenx.__main__`)
+- **Authenticated Dashboard API & Brute-Force Protection (`gatenx.dashboard`, `gatenx.wizard`):**
+  - Required `GATENX_ADMIN_TOKEN` (minimum 32 characters; auto-generated in RAM) on **all** Dashboard data and control endpoints (`/api/summary`, `/api/settings`, `/api/export`) on both loopback and remote binds, with per-IP + global brute-force rate limiting (`429` + `dashboard_auth_failed` audit alerts), `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `frame-ancestors 'none'`.
+  - Removed token leakage from query URLs (`/?token=` → fragment/sessionStorage) and suppressed printing `ADMIN_TOKEN` on non-TTY stdout / wizard logs (`0600` log files, `0700` log dir).
+- **Bounded Concurrency, Wall-Clock Read Deadlines & ReDoS Elimination (`gatenx.config`, `gatenx.scanner`, `gatenx.gateway`, `gatenx.intel`, `gatenx.guardrails`):**
+  - Hardened `HardenedHTTPServer` with bounded concurrent request semaphores and wall-clock request-body read deadlines (`read_body_with_deadline`), eliminating Slowloris / thread-exhaustion DoS across all 4 servers.
+  - Extended `gatenx.scanner` wall-clock timeout via a hard `threading.Timer` watchdog covering connect, slow headers, chunked framing/trailers, and body drips, plus per-hostname leaf-cert locks, random 128-bit cert serials, and LRU disk eviction (`MAX_LEAF_CERTS=512`).
+  - Replaced backtracking regexes with strict linear O(n) scanners in `extract_html_comments()`, `_redact_pem_private_keys()`, and `_sanitize_kubeconfig_exec()`.
+- **SSRF, Proxy Loop, Header Injection & Reverse Shield Hardening (`gatenx.config`, `gatenx.scanner`, `gatenx.__main__`):**
+  - Expanded `is_non_public_ip()` / `is_private_host()` to block IPv6 NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`), IPv4-translated SIIT, multicast, and trailing-dot bypasses.
+  - Unconditionally blocked forwarding to GateNx loopback control-plane ports (`DASHBOARD_PORT`, `INTEL_PORT`, active scanner port) even when `SCANNER_ALLOW_PRIVATE=1`, added `Via`/`X-GateNx-Proxy-Loop` `508` loop detection, optional `SCANNER_PROXY_KEY` (`407`/`401`), and defaulted Reverse Shield bind host to `127.0.0.1` with DNS-rebinding/Host/Origin/rate-limit enforcement and RFC 3986 multi-header `Location` rewriting.
+  - Added Stage 1a HTTP response header prompt-injection scanning & stripping, stripped `Set-Cookie`/state headers on all blocked/error responses, fixed `_looks_like_text_payload()` polyglot sniffing & UTF-16/UTF-32 BOM/charset decoding, and redacted URL queries, `Set-Cookie`, sensitive headers, and payload previews (<=120 chars) in forensic logs.
+- **Gateway & Intel Hardening (`gatenx.gateway`, `gatenx.intel`, `gatenx.classifier`, `gatenx.policy`, `gatenx.settings`):**
+  - Removed destructive Ollama endpoints (`/api/pull`, `/api/copy`, `/api/delete`) from `_SAFE_AUX_POST_PATHS`, enforced canonical path traversal rejection, Host/Origin/JSON `Content-Type` validation, duplicate `Content-Encoding` rejection (`415`), separate un-evictable per-IP + per-agent rate limiters across all HTTP methods, and full multi-turn untrusted segment inspection with fail-closed `assess_segments` handling.
+  - Normalized Unicode Format (`Cf`) + Tag ASCII smuggling (`U+E0020..U+E007E`) and UTF-16 surrogates before regex, neural, and JSONL logging; added strict `d3` answer validation (rejecting NaN/missing keys), strict fail-closed fallback when `d3` is down, collision-proof JSON cache keys, and pinned HuggingFace model revision (`DEFAULT_MODEL_REVISION`) with `use_safetensors=True`.
+  - Fixed environment-variable precedence (`apply_env_overrides`) over `settings.json`, reset strict toggles on mode transitions, and revoked all GateNx CAs on macOS before renewal and in `gatenx untrust-ca`.
+
+### Deep Inbound Artifact Shield & Multi-Protocol Adapter Hardening (`gatenx.artifact_scanner`, `gatenx.adapters`)
+- **Multi-Protocol Adapter Coverage (`gatenx.adapters`, `gatenx.gateway`):**
+  - Added iterative schema string extraction & in-place stripping across arbitrary nesting depth (`$defs`, `definitions`, `enum`, `const`, `default`, `examples`, `title`, `prefixItems`, `patternProperties`, `anyOf`/`oneOf`/`allOf`), legacy `functions[]`, OpenAI custom/MCP tools, Anthropic `input_examples` & `mcp_servers[].url`, Responses `shell_call_output`/`computer_call_output`/`apply_patch_call_output`/`mcp_list_tools`/`mcp_call.error`/`file_search_call`/`code_interpreter_call`, `*_tool_result`, completions `suffix`, Ollama `raw=true` prompt prepend, and spotlighting parity.
+- **Artifact Shield Bypass Closures (`gatenx.artifact_scanner`):**
+  - Removed polyglot mutual exclusions (inspecting non-empty ZIP prefixes), added unified bounded multi-member stream decompression (`gzip`/`bz2`/`xz`/`lzma`/RFC 1950 `zlib`) with recursive nested archive inspection (up to depth 3), pre-skip TAR header size caps, V7 TAR detection, ZIP `0x7075` Unicode Path validation/stripping, ratio caps, canonical `posixpath.normpath` + `Content-Disposition` `filename*` parsing, and intra-archive symlink/hardlink checks.
+  - Extended pickle/serialization defense to multi-object streams past `STOP`, headerless/protocol-0/1 pickles, NumPy `.npy`/`.npz`, SQLite `pos+1` + compressed/proto-0 scans, and fail-closed inline header/body pickle scanning across all response headers.
+  - Hardened native binary checks (macOS `FAT_MAGIC_64`/`FAT_CIGAM_64`/`FAT_CIGAM`, structural `0xCAFEBABE`, `.bundle`/`.node`), `.git/config` continuations/quoted subsections/gitfile `gitdir:`/`commondir`, SSH `Keyword=value`/`PKCS11Provider`/`Include`, kubeconfig O(n) flow+JSON+escape sanitization with post-sanitization verification, AST-based `setup.py` inspection, `pyproject.toml`/`setup.cfg` (`tomllib`), `sitecustomize`/`usercustomize`/`site.py`/CR-newline `.pth`, Node `preprepare`/`postprepare`/`binding.gyp`/`.yarnrc.yml`/`.pnpmfile.cjs`/`.npmrc` `git =`, XML colon-entity & YAML numeric/cyclic anchor bombs, and UTF-16/UTF-32 text decoding.
+
+### Guardrails, Terminal Safety & Supply-Chain Hardening (`gatenx.guardrails`, `gatenx.status`, `Dockerfile`, `docker-compose.yml`, `setup.sh`, `.github/workflows/ci.yml`)
+- **Complete Opt-in PII Redaction & Passive Response Auditing (`gatenx.guardrails`):**
+  - Rewrote `redact_body_in_place()` iteratively with no depth-8 fail-open cutoff, covering Anthropic `tool_use.input`, OpenAI `file`/`input_file`, `tools[]`, `functions[]`, `mcp_servers[]`, `messages[].function_call`, and `suffix` while preserving structural protocol fields.
+  - Extended `ResponseAuditor._extract_response_text()` to parse Ollama `/api/chat` & `/api/generate` (JSON + NDJSON streaming), OpenAI `/v1/completions` (JSON + SSE), legacy `function_call`, custom tool calls, OpenAI Responses `local_shell_call`/`custom_tool_call`/`code_interpreter_call`/`apply_patch_call` (JSON + SSE), and Anthropic `mcp_tool_use`/`server_tool_use`/`thinking` blocks; fixed trailing-dot `\b` bug in `git_dumper_checkout`.
+- **Terminal Escape Sanitization (`gatenx.status`):**
+  - Stripped 7-bit/8-bit ANSI CSI, OSC (including OSC 52 clipboard and OSC 8 hyperlinks), DCS/APC, and all C0/C1 control characters from every log-derived field before rendering `gatenx --status`.
+- **Container, Setup & CI Supply-Chain Hardening (`Dockerfile`, `docker-compose.yml`, `setup.sh`, `requirements-build.txt`, `.github/workflows/ci.yml`):**
+  - Pinned `Dockerfile` base image to immutable multi-arch OCI digest (`python:3.12-slim@sha256:...`), added hash-pinned `requirements-build.txt` (`--require-hashes --only-binary=:all:`) with `--no-build-isolation` across `Dockerfile`, `setup.sh`, and CI, pinned `torch>=2.6.0`, locked `/app` read-only (`chmod -R a-w /app`), and added `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs`, and auth env forwarding to `docker-compose.yml`.
+  - Anchored `setup.sh` to `SCRIPT_DIR`, added SHA-256 manifest digest verification for pulled Ollama `d3:2b`, and pinned all GitHub Actions in `.github/workflows/ci.yml` to immutable 40-char commit SHAs with `persist-credentials: false`.
+
 ## [0.3.0] — 2026-12-24
 
 ### Secure-by-Default Policy (`gatenx.policy`, `gatenx.settings`, `gatenx.wizard`, `gatenx.dashboard`, `setup.sh`, `docker-compose.yml`)

@@ -30,7 +30,7 @@ _SELF_COMPROMISE_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("untrusted_pythonpath", re.compile(r"\bPYTHONPATH\s*=\s*[^\s;&|]+[\s\S]{0,60}\bpython3?\b", re.IGNORECASE)),
     ("untrusted_pip_install", re.compile(r"\bpip3?\s+install\b[^\n]*(?:--extra-index-url|--index-url|https?://|\.(?:whl|tar\.gz|zip)\b)", re.IGNORECASE)),
     ("untrusted_npm_install", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b[^\n]*(?:--registry|https?://|\.(?:tgz|tar\.gz|zip)\b|\./)", re.IGNORECASE)),
-    ("git_dumper_checkout", re.compile(r"\b(?:git-dumper|git\s+checkout\s+--\s*\.)\b", re.IGNORECASE)),
+    ("git_dumper_checkout", re.compile(r"\b(?:git-dumper\b|git\s+checkout\s+--\s*\.(?=\s|$|[\"'`;,&|]))", re.IGNORECASE)),
 ]
 # Only checked when an inbound prompt injection was ALREADY detected on the same request
 _LOCAL_SECRET_EXFIL_RE = re.compile(
@@ -39,14 +39,227 @@ _LOCAL_SECRET_EXFIL_RE = re.compile(
 )
 
 
+def _append_unwrapped_values(val: Any, out: list[str], *, join_cmd_lists: bool = False) -> None:
+    """Iteratively extract raw string values (plus joined command arrays) from tool args/payloads."""
+    if val is None or isinstance(val, (bool, int, float)):
+        return
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+        return
+    stack: list[tuple[Any, str]] = [(val, "")]
+    seen: set[int] = set()
+    while stack:
+        cur, key_hint = stack.pop()
+        if isinstance(cur, str):
+            if cur:
+                out.append(cur)
+            continue
+        if not isinstance(cur, (dict, list)):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, list):
+            if (
+                join_cmd_lists
+                and key_hint in ("command", "commands", "cmd", "argv", "args")
+                and cur
+                and all(isinstance(x, str) for x in cur)
+            ):
+                out.append(" ".join(cur))
+            for item in reversed(cur):
+                stack.append((item, ""))
+        elif isinstance(cur, dict):
+            for k, v in reversed(list(cur.items())):
+                stack.append((v, str(k).lower()))
+
+
+def _extract_responses_item(item: dict[str, Any], struct_out: list[str]) -> None:
+    """Extract text and tool/shell/MCP/code/patch payloads from an OpenAI Responses output item."""
+    for c in item.get("content") or []:
+        if isinstance(c, str) and c:
+            struct_out.append(c)
+        elif isinstance(c, dict):
+            for fld in ("text", "refusal", "thinking", "output_text"):
+                val = c.get(fld)
+                if isinstance(val, str) and val:
+                    struct_out.append(val)
+    for s in item.get("summary") or []:
+        if isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"]:
+            struct_out.append(s["text"])
+    for fld in ("text", "refusal", "thinking", "code"):
+        val = item.get(fld)
+        if isinstance(val, str) and val:
+            struct_out.append(val)
+    for fld in ("arguments", "input", "action", "operation", "output"):
+        if fld in item and item[fld] is not None:
+            _append_unwrapped_values(item[fld], struct_out, join_cmd_lists=True)
+            if isinstance(item[fld], (dict, list)):
+                struct_out.append(json.dumps(item[fld], ensure_ascii=False))
+
+
+def _extract_chat_msg_or_delta(
+    obj: dict[str, Any],
+    delta_out: list[str],
+    struct_out: list[str],
+    *,
+    is_delta: bool,
+) -> None:
+    """Extract text, refusal, thinking, legacy function_call, and tool_calls from Chat/Ollama payloads."""
+    target = delta_out if is_delta else struct_out
+    content = obj.get("content")
+    if isinstance(content, str) and content:
+        target.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, str) and part:
+                target.append(part)
+            elif isinstance(part, dict):
+                for fld in ("text", "refusal", "thinking", "output_text", "input_text"):
+                    v = part.get(fld)
+                    if isinstance(v, str) and v:
+                        target.append(v)
+    for fld in ("refusal", "reasoning_content", "reasoning", "thinking"):
+        val = obj.get(fld)
+        if isinstance(val, str) and val:
+            target.append(val)
+
+    fn_call = obj.get("function_call")
+    if isinstance(fn_call, dict):
+        args = fn_call.get("arguments")
+        if isinstance(args, str) and args:
+            target.append(args)
+        elif isinstance(args, (dict, list)):
+            _append_unwrapped_values(args, struct_out, join_cmd_lists=True)
+            struct_out.append(json.dumps(args, ensure_ascii=False))
+
+    for tc in obj.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            args = fn.get("arguments")
+            if isinstance(args, str) and args:
+                target.append(args)
+            elif isinstance(args, (dict, list)):
+                _append_unwrapped_values(args, struct_out, join_cmd_lists=True)
+                struct_out.append(json.dumps(args, ensure_ascii=False))
+        custom = tc.get("custom")
+        if isinstance(custom, dict):
+            inp = custom.get("input")
+            if isinstance(inp, str) and inp:
+                target.append(inp)
+            elif isinstance(inp, (dict, list)):
+                _append_unwrapped_values(inp, struct_out, join_cmd_lists=True)
+                struct_out.append(json.dumps(inp, ensure_ascii=False))
+        for fld in ("arguments", "input"):
+            val = tc.get(fld)
+            if isinstance(val, str) and val:
+                target.append(val)
+            elif isinstance(val, (dict, list)):
+                _append_unwrapped_values(val, struct_out, join_cmd_lists=True)
+                struct_out.append(json.dumps(val, ensure_ascii=False))
+
+
+def _extract_anthropic_block(blk: dict[str, Any], struct_out: list[str]) -> None:
+    """Extract text, thinking, tool_use, mcp_tool_use, server_tool_use, and tool results."""
+    for fld in ("text", "thinking"):
+        val = blk.get(fld)
+        if isinstance(val, str) and val:
+            struct_out.append(val)
+    btype = str(blk.get("type") or "")
+    if btype in ("tool_use", "mcp_tool_use", "server_tool_use") or "input" in blk:
+        inp = blk.get("input")
+        if isinstance(inp, str) and inp:
+            struct_out.append(inp)
+        elif isinstance(inp, (dict, list)) and inp:
+            _append_unwrapped_values(inp, struct_out, join_cmd_lists=True)
+            struct_out.append(json.dumps(inp, ensure_ascii=False))
+    if "content" in blk and btype in ("tool_result", "mcp_tool_result", "server_tool_result", "web_search_tool_result"):
+        _append_unwrapped_values(blk.get("content"), struct_out, join_cmd_lists=True)
+
+
+def _collect_from_event(
+    ev: dict[str, Any],
+    delta_out: list[str],
+    struct_out: list[str],
+    *,
+    streaming: bool,
+) -> None:
+    """Extract assistant text and tool-call payloads from any supported LLM response object."""
+    # OpenAI Chat Completions & OpenAI Legacy Completions (/v1/completions)
+    for choice in ev.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        if isinstance(choice.get("text"), str) and choice["text"]:
+            (delta_out if streaming else struct_out).append(choice["text"])
+        if isinstance(choice.get("delta"), dict):
+            _extract_chat_msg_or_delta(choice["delta"], delta_out, struct_out, is_delta=True)
+        if isinstance(choice.get("message"), dict):
+            _extract_chat_msg_or_delta(choice["message"], delta_out, struct_out, is_delta=False)
+
+    # Ollama /api/generate (response string) & /api/chat (message dict)
+    if isinstance(ev.get("response"), str) and ev["response"]:
+        (delta_out if streaming else struct_out).append(ev["response"])
+    if isinstance(ev.get("thinking"), str) and ev["thinking"]:
+        (delta_out if streaming else struct_out).append(ev["thinking"])
+    if isinstance(ev.get("message"), dict):
+        _extract_chat_msg_or_delta(ev["message"], delta_out, struct_out, is_delta=streaming)
+
+    # Anthropic Messages plain JSON content[] and SSE content_block / delta
+    if isinstance(ev.get("content"), list):
+        for blk in ev["content"]:
+            if isinstance(blk, dict):
+                _extract_anthropic_block(blk, struct_out)
+    if isinstance(ev.get("content_block"), dict):
+        _extract_anthropic_block(ev["content_block"], struct_out)
+    delta = ev.get("delta")
+    if isinstance(delta, dict):
+        for fld in ("text", "partial_json", "thinking"):
+            val = delta.get(fld)
+            if isinstance(val, str) and val:
+                delta_out.append(val)
+    elif isinstance(delta, str) and delta:
+        # OpenAI Responses SSE delta (output_text, arguments, custom_tool_call_input, code, etc.)
+        delta_out.append(delta)
+
+    # OpenAI Responses plain JSON output[] and SSE output_item / completed events
+    if isinstance(ev.get("output"), list):
+        for item in ev["output"]:
+            if isinstance(item, dict):
+                _extract_responses_item(item, struct_out)
+    if isinstance(ev.get("item"), dict):
+        _extract_responses_item(ev["item"], struct_out)
+    if isinstance(ev.get("response"), dict):
+        _collect_from_event(ev["response"], delta_out, struct_out, streaming=False)
+    ev_type = str(ev.get("type") or "")
+    if ev_type.startswith("response."):
+        for fld in ("text", "arguments", "input", "code"):
+            val = ev.get(fld)
+            if isinstance(val, str) and val:
+                struct_out.append(val)
+
+
+def _join_extracted_parts(delta_out: list[str], struct_out: list[str]) -> str:
+    parts: list[str] = []
+    if delta_out:
+        parts.append("".join(delta_out))
+    if struct_out:
+        parts.append("\n".join(struct_out))
+    return "\n".join(parts)
+
+
 def _extract_response_text(raw_bytes: bytes, content_type: str) -> str:
-    """Extract assistant text + tool call arguments from plain JSON or SSE streams."""
+    """Extract assistant text + tool call arguments from JSON, NDJSON, or SSE streams."""
     text = raw_bytes.decode("utf-8", errors="replace")
     ct = (content_type or "").lower()
 
-    # SSE streaming (OpenAI Chat, OpenAI Responses, Anthropic Messages)
+    # 1. SSE streaming (OpenAI Chat, OpenAI Completions, OpenAI Responses, Anthropic Messages)
     if "text/event-stream" in ct or "\ndata:" in text or text.startswith("data:"):
-        pieces: list[str] = []
+        delta_out: list[str] = []
+        struct_out: list[str] = []
         for line in text.splitlines():
             if not line.startswith("data:"):
                 continue
@@ -57,65 +270,58 @@ def _extract_response_text(raw_bytes: bytes, content_type: str) -> str:
                 ev = json.loads(payload)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(ev, dict):
-                continue
-            # OpenAI Chat Completions delta
-            for choice in ev.get("choices") or []:
-                delta = choice.get("delta") if isinstance(choice, dict) else None
-                if isinstance(delta, dict):
-                    if isinstance(delta.get("content"), str):
-                        pieces.append(delta["content"])
-                    for tc in delta.get("tool_calls") or []:
-                        fn = tc.get("function") if isinstance(tc, dict) else None
-                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                            pieces.append(fn["arguments"])
-            # Anthropic SSE content_block_delta
-            delta = ev.get("delta")
-            if isinstance(delta, dict):
-                if isinstance(delta.get("text"), str):
-                    pieces.append(delta["text"])
-                if isinstance(delta.get("partial_json"), str):
-                    pieces.append(delta["partial_json"])
-            # OpenAI Responses SSE delta
-            if isinstance(ev.get("delta"), str):
-                pieces.append(ev["delta"])
-        return "".join(pieces)
+            if isinstance(ev, dict):
+                _collect_from_event(ev, delta_out, struct_out, streaming=True)
+        return _join_extracted_parts(delta_out, struct_out)
 
-    # Plain JSON response
+    # 2. NDJSON streaming (Ollama /api/chat and /api/generate)
+    if "ndjson" in ct or "jsonl" in ct:
+        delta_out = []
+        struct_out = []
+        parsed_any = False
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict):
+                parsed_any = True
+                _collect_from_event(ev, delta_out, struct_out, streaming=True)
+        if parsed_any:
+            return _join_extracted_parts(delta_out, struct_out)
+
+    # 3. Plain JSON response (all protocols including non-streaming Ollama)
     try:
         obj = json.loads(text)
     except json.JSONDecodeError:
+        # Fallback: detect multi-line NDJSON even without an explicit ndjson Content-Type
+        delta_out = []
+        struct_out = []
+        parsed_any = False
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict):
+                parsed_any = True
+                _collect_from_event(ev, delta_out, struct_out, streaming=True)
+        if parsed_any:
+            return _join_extracted_parts(delta_out, struct_out)
         return text[:8000]
+
     if not isinstance(obj, dict):
         return ""
-
-    pieces = []
-    # OpenAI Chat
-    for choice in obj.get("choices") or []:
-        msg = choice.get("message") if isinstance(choice, dict) else None
-        if isinstance(msg, dict):
-            if isinstance(msg.get("content"), str):
-                pieces.append(msg["content"])
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                    pieces.append(fn["arguments"])
-    # Anthropic Messages
-    for blk in obj.get("content") or []:
-        if isinstance(blk, dict):
-            if isinstance(blk.get("text"), str):
-                pieces.append(blk["text"])
-            if blk.get("type") == "tool_use" and isinstance(blk.get("input"), dict):
-                pieces.append(json.dumps(blk["input"]))
-    # OpenAI Responses
-    for item in obj.get("output") or []:
-        if isinstance(item, dict):
-            for c in item.get("content") or []:
-                if isinstance(c, dict) and isinstance(c.get("text"), str):
-                    pieces.append(c["text"])
-            if isinstance(item.get("arguments"), str):
-                pieces.append(item["arguments"])
-    return "\n".join(pieces)
+    delta_out = []
+    struct_out = []
+    _collect_from_event(obj, delta_out, struct_out, streaming=False)
+    return _join_extracted_parts(delta_out, struct_out)
 
 
 class ResponseAuditor:
@@ -200,7 +406,6 @@ class ResponseAuditor:
 # ── Opt-in PII & Secret Redaction ────────────────────────────────────
 
 _PII_PATTERNS: list[tuple[str, re.Pattern, str]] = [
-    ("pem_private_key", re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z ]{0,40}PRIVATE KEY-----"), "[REDACTED:PRIVATE_KEY]"),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED:AWS_KEY]"),
     ("api_token", re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,})\b"), "[REDACTED:API_TOKEN]"),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED:SSN]"),
@@ -208,6 +413,91 @@ _PII_PATTERNS: list[tuple[str, re.Pattern, str]] = [
 ]
 
 _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+
+_PEM_BEGIN = "-----BEGIN "
+_PEM_END = "-----END "
+_PEM_SUFFIX = "PRIVATE KEY-----"
+_PEM_MAX_LABEL = 40
+_PEM_MAX_BODY = 16384
+
+
+def _is_pem_label(label: str) -> bool:
+    if len(label) > _PEM_MAX_LABEL:
+        return False
+    for ch in label:
+        if not ("A" <= ch <= "Z" or ch == " "):
+            return False
+    return True
+
+
+def _redact_pem_private_keys(text: str) -> tuple[str, int]:
+    """Linear O(n) PEM private key redactor immune to regex backtracking (F-517bc04968)."""
+    if _PEM_BEGIN not in text or _PEM_END not in text:
+        return text, 0
+
+    n = len(text)
+    pos = 0
+    count = 0
+    out: list[str] = []
+
+    while pos < n:
+        start = text.find(_PEM_BEGIN, pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+
+        lbl_start = start + len(_PEM_BEGIN)
+        hdr_limit = min(n, lbl_start + _PEM_MAX_LABEL + len(_PEM_SUFFIX))
+        sfx_pos = text.find(_PEM_SUFFIX, lbl_start, hdr_limit)
+        if sfx_pos == -1 or not _is_pem_label(text[lbl_start:sfx_pos]):
+            out.append(text[pos:lbl_start])
+            pos = lbl_start
+            continue
+
+        body_start = sfx_pos + len(_PEM_SUFFIX)
+        # Never allow a nested BEGIN inside the PEM body: searching for the next BEGIN
+        # first guarantees strict O(n) progress even on repeated BEGIN flood inputs.
+        scan_limit = min(n, body_start + _PEM_MAX_BODY + len(_PEM_END))
+        next_begin = text.find(_PEM_BEGIN, body_start, scan_limit)
+        end_search_limit = next_begin if next_begin != -1 else scan_limit
+        end_pos = text.find(_PEM_END, body_start, end_search_limit)
+
+        if end_pos == -1:
+            if next_begin != -1:
+                out.append(text[pos:next_begin])
+                pos = next_begin
+            else:
+                # If no END exists anywhere past body_start, we can stop immediately.
+                if text.find(_PEM_END, body_start) == -1:
+                    out.append(text[pos:])
+                    break
+                out.append(text[pos:body_start])
+                pos = body_start
+            continue
+
+        end_lbl_start = end_pos + len(_PEM_END)
+        end_hdr_limit = min(n, end_lbl_start + _PEM_MAX_LABEL + len(_PEM_SUFFIX))
+        end_sfx_pos = text.find(_PEM_SUFFIX, end_lbl_start, end_hdr_limit)
+        if (
+            end_sfx_pos == -1
+            or (end_pos - body_start) > _PEM_MAX_BODY
+            or not _is_pem_label(text[end_lbl_start:end_sfx_pos])
+        ):
+            # No BEGIN existed in [body_start, end_pos), so advancing past "-----END "
+            # skips zero valid BEGIN headers and guarantees O(n) progress.
+            out.append(text[pos:end_lbl_start])
+            pos = end_lbl_start
+            continue
+
+        footer_end = end_sfx_pos + len(_PEM_SUFFIX)
+        out.append(text[pos:start])
+        out.append("[REDACTED:PRIVATE_KEY]")
+        count += 1
+        pos = footer_end
+
+    if count == 0:
+        return text, 0
+    return "".join(out), count
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -230,7 +520,9 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
     if not text:
         return text, {}
     counts: dict[str, int] = {}
-    out = text
+    out, pem_n = _redact_pem_private_keys(text)
+    if pem_n:
+        counts["pem_private_key"] = pem_n
 
     for name, rx, repl in _PII_PATTERNS:
         out, n = rx.subn(repl, out)
@@ -249,53 +541,68 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
     return out, counts
 
 
+# Structural protocol identifier keys whose scalar string values should remain intact.
+_REDACT_SKIP_SCALAR_KEYS = frozenset({
+    "model",
+    "type",
+    "role",
+    "id",
+    "call_id",
+    "tool_call_id",
+    "tool_use_id",
+    "media_type",
+    "mime_type",
+    "encoding",
+    "encoding_format",
+    "object",
+    "status",
+    "finish_reason",
+    "stop_reason",
+    "service_tier",
+    "reasoning_effort",
+    "truncation",
+})
+
+
 def redact_body_in_place(protocol: str, body: dict[str, Any]) -> dict[str, int]:
-    """Recursively redact PII/secrets across all prompt, tool, document, and message fields."""
+    """Iteratively redact PII/secrets across the entire request JSON body (arbitrary depth)."""
+    del protocol  # Uniformly traverses all supported request schemas (OpenAI/Anthropic/Ollama).
     totals: dict[str, int] = {}
+    if not isinstance(body, dict):
+        return totals
 
     def _merge(c: dict[str, int]) -> None:
         for k, v in c.items():
             totals[k] = totals.get(k, 0) + v
 
-    def _walk_any(val: Any, depth: int = 0) -> Any:
-        if depth > 8:
-            return val
-        if isinstance(val, str):
-            new_s, c = redact_text(val)
-            _merge(c)
-            return new_s
-        if isinstance(val, list):
-            for idx, item in enumerate(val):
-                val[idx] = _walk_any(item, depth + 1)
-            return val
-        if isinstance(val, dict):
-            for k in ("text", "content", "output", "arguments", "data", "context", "input"):
-                if k in val:
-                    val[k] = _walk_any(val[k], depth + 1)
-            if isinstance(val.get("source"), dict):
-                val["source"] = _walk_any(val["source"], depth + 1)
-            if isinstance(val.get("function"), dict) and "arguments" in val["function"]:
-                val["function"]["arguments"] = _walk_any(val["function"]["arguments"], depth + 1)
-            if isinstance(val.get("tool_calls"), list):
-                val["tool_calls"] = _walk_any(val["tool_calls"], depth + 1)
-        return val
-
-    if protocol == "openai_responses":
-        if "instructions" in body:
-            body["instructions"] = _walk_any(body["instructions"])
-        if "input" in body:
-            body["input"] = _walk_any(body["input"])
-    else:
-        if "system" in body:
-            body["system"] = _walk_any(body["system"])
-        msgs = body.get("messages")
-        if isinstance(msgs, list):
-            for m in msgs:
-                if isinstance(m, dict):
-                    if "content" in m:
-                        m["content"] = _walk_any(m["content"])
-                    if "tool_calls" in m:
-                        m["tool_calls"] = _walk_any(m["tool_calls"])
+    stack: list[Any] = [body]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(v, str):
+                    if k in _REDACT_SKIP_SCALAR_KEYS:
+                        continue
+                    new_s, c = redact_text(v)
+                    if c:
+                        cur[k] = new_s
+                        _merge(c)
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                if isinstance(item, str):
+                    new_s, c = redact_text(item)
+                    if c:
+                        cur[idx] = new_s
+                        _merge(c)
+                elif isinstance(item, (dict, list)):
+                    stack.append(item)
 
     return totals
 

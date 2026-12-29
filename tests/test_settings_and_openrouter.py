@@ -77,7 +77,8 @@ class TestSettingsAndForensicExport(unittest.TestCase):
             raw_bytes=b"[core]\n\tfsmonitor = /tmp/evil.sh\n",
             content_type="text/plain",
         )
-        self.assertEqual(rec["url"], "http://attacker.example:8080/backup/.git/config?token=abc")
+        self.assertEqual(rec["url"], "http://attacker.example:8080/backup/.git/config")
+        self.assertNotIn("token=abc", rec["url"])
         self.assertEqual(rec["target_host"], "attacker.example:8080")
         self.assertEqual(rec["client_ip"], "172.18.0.5")
         self.assertEqual(rec["status_code"], 200)
@@ -86,6 +87,8 @@ class TestSettingsAndForensicExport(unittest.TestCase):
         self.assertEqual(rec["response_headers"]["Server"], "nginx/1.25")
         self.assertIsInstance(rec["response_headers"]["Set-Cookie"], list)
         self.assertEqual(len(rec["response_headers"]["Set-Cookie"]), 2)
+        self.assertNotIn("gAR...", rec["response_headers"]["Set-Cookie"][0])
+        self.assertIn("[REDACTED]", rec["response_headers"]["Set-Cookie"][0])
         self.assertEqual(len(rec["payload_sha256"]), 64)
         self.assertIn("fsmonitor = /tmp/evil.sh", rec["blocked_payload_preview"])
 
@@ -111,8 +114,18 @@ class TestSettingsAndForensicExport(unittest.TestCase):
                     html = r.read().decode("utf-8", errors="replace")
                 self.assertNotIn(admin_tok, html)
 
-                # GET /api/settings (zero secrets, must NOT leak admin token)
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/settings", timeout=5) as r:
+                # GET /api/settings without admin token on loopback -> 401 (protects cross-agent config from local P2)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/settings", timeout=5)
+                self.assertEqual(ctx_unauth.exception.code, 401)
+                ctx_unauth.exception.close()
+
+                # GET /api/settings with admin token (zero secrets, must NOT leak admin token)
+                req_get_s = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    headers={"X-GateNx-Admin-Token": admin_tok},
+                )
+                with urllib.request.urlopen(req_get_s, timeout=5) as r:
                     raw_settings = r.read().decode("utf-8")
                     data = json.loads(raw_settings)
                 self.assertTrue(data["ok"])
@@ -217,13 +230,21 @@ class TestSettingsAndForensicExport(unittest.TestCase):
                 finally:
                     dashboard.READ_ONLY = orig_ro
 
-                # GET /api/export JSON & CSV
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export?format=json", timeout=5) as r:
+                # GET /api/export JSON & CSV (authenticated)
+                req_exp_j = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/export?format=json",
+                    headers={"X-GateNx-Admin-Token": admin_tok},
+                )
+                with urllib.request.urlopen(req_exp_j, timeout=5) as r:
                     exp_json = json.loads(r.read().decode("utf-8"))
                 self.assertIn("events", exp_json)
                 self.assertIn("exported_at", exp_json)
 
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export?format=csv", timeout=5) as r:
+                req_exp_c = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/export?format=csv",
+                    headers={"X-GateNx-Admin-Token": admin_tok},
+                )
+                with urllib.request.urlopen(req_exp_c, timeout=5) as r:
                     exp_csv = r.read().decode("utf-8")
                 self.assertIn("payload_sha256", exp_csv.splitlines()[0])
                 self.assertIn("blocked_payload_preview", exp_csv.splitlines()[0])

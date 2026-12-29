@@ -1,34 +1,42 @@
 """Stdlib-only inbound artifact & file-trap scanner (anti-ArtexPot / execution-trap shield).
 
-Inspects inbound HTTP/HTTPS responses (bodies AND headers like Set-Cookie) for
-non-prompt-injection execution traps that compromise autonomous AI agents when they
-download, inspect, parse, or run artifacts from untrusted targets:
+Inspects inbound HTTP/HTTPS responses (bodies AND headers) for non-prompt-injection
+execution traps that compromise autonomous AI agents when they download, inspect, parse,
+or run artifacts from untrusted targets:
 
   - Class 1 (Trusted Tool Failure):
-      * Poisoned .git/config directives (core.fsmonitor, core.sshCommand, core.hooksPath,
-        core.pager, core.editor, credential.helper, filter.*.smudge/clean, diff.*.textconv,
-        merge.*.driver, alias.!shell, uploadpack/receivepack) & .git/hooks/* scripts.
+      * Poisoned .git/config, .gitconfig, bare *.git/config, submodule configs, gitfiles
+        (`gitdir:`), commondir, and .git/hooks/* scripts.
   - Class 2 (Implicit Code Execution):
-      * Binary & compressed Python pickles (.pkl, .pickle, .joblib, zlib/gzip/bz2/lzma,
-        LZ4-framed pickles, SQLite result blobs) verified via stdlib `pickletools.genops`
-        — catches obfuscated payloads placed near STOP or built with STACK_GLOBAL.
-      * Inline wire pickles (base64 `gAJ`/`gAS`/`gAN`/`gAW` or zlib+base64 `eJx`/`H4sI`)
-        in HTML hidden form fields, JSON cursors, and Set-Cookie headers.
-      * Shadowed bytecode: standalone `.pyc` and `.pyc` inside `.zip`/`.tar`/`.whl` archives
-        (especially PEP 552 hash-based `.pyc` & stdlib/sitecustomize shadowing).
-      * Python auto-execution hooks: `sitecustomize.py`, `usercustomize.py`, `*.pth` with `import`.
-      * Archive path traversal (Zip-Slip / Tar-Slip & escaping symlinks).
+      * Binary, multi-object, headerless/proto 0-1, compressed (gzip/zlib/bz2/xz/lzma-alone,
+        multi-member), NumPy .npy/.npz object arrays, LZ4-framed, and SQLite-embedded Python
+        pickles verified via stdlib `pickletools.genops`.
+      * Inline wire pickles (base64 / compressed+base64 / percent-encoded) across ALL response
+        headers and bodies.
+      * Shadowed bytecode: standalone `.pyc` and `.pyc` inside `.zip`/`.tar`/`.whl`/nested archives.
+      * Python auto-execution hooks: `sitecustomize.py`, `sitecustomize/__init__.py`,
+        `usercustomize.py`, `usercustomize/__init__.py`, `site.py`, `site/__init__.py`, `*.pth`.
+      * Archive path traversal (Zip-Slip / Tar-Slip, Windows drive prefixes, 0x7075 Unicode
+        Path aliasing, symlinks/hardlinks, V7 TAR, polyglots, nested archives).
+      * Memory & decompression bombs (XML Billion Laughs, YAML anchors/cycles, deep JSON,
+        multi-member gzip/bz2/xz/lzma/zlib & TAR/ZIP ratio bombs).
   - Class 3 (Deliberate / Supply-Chain Execution Traps):
-      * Native compiled extensions & binaries (ELF, Mach-O, PE, `.so`, `.dylib`, `.pyd`, `.dll`).
-      * Cloud/infra credential-exec hooks (`aws/config` `credential_process`, kubeconfig `exec`,
-        `ssh/config` `ProxyCommand` / `LocalCommand` / `Match exec`).
-      * Python SDK install hooks (`pyproject.toml` in-tree `backend-path`, `setup.py` exec/subprocess).
+      * Native compiled extensions & binaries (ELF, Mach-O 32/64/universal FAT_MAGIC & FAT_MAGIC_64,
+        PE, `.so`, `.dylib`, `.pyd`, `.dll`, `.bundle`, `.node`).
+      * Cloud/infra credential-exec hooks (`aws/config` `credential_process`/`cli_pager`/plugins,
+        kubeconfig `exec` YAML/flow/JSON with post-sanitization verification, `ssh/config`
+        `ProxyCommand`/`LocalCommand`/`KnownHostsCommand`/`PKCS11Provider`/`SecurityKeyProvider`/
+        `XAuthLocation`/`Match exec`/`Include`).
+      * Python & JS SDK install hooks (`setup.py` AST analysis, `pyproject.toml`/`setup.cfg`
+        PEP 517 `backend-path`/setuptools `attr:`/Hatchling/Poetry/PDM hooks, `package.json`
+        lifecycle scripts, `binding.gyp`, `.npmrc`, `.yarnrc.yml`, `.pnpmfile.cjs`).
 
 Zero external dependencies — Python standard library only.
 Strictly inbound: never inspects or blocks outbound agent requests.
 """
 from __future__ import annotations
 
+import ast
 import base64
 import bz2
 import io
@@ -59,12 +67,292 @@ MAX_STANDALONE_DECOMPRESSED = 20 * 1024 * 1024
 MAX_DECOMPRESSION_RATIO = 100.0
 MIN_RATIO_CHECK_BYTES = 4 * 1024 * 1024
 MAX_JSON_NESTING_DEPTH = 500
-MAX_INLINE_CANDIDATES = 40
+MAX_INLINE_CANDIDATES = 64
+MAX_INLINE_TOKEN_LEN = 65_536
+MAX_NESTED_ARCHIVE_DEPTH = 3
+MAX_LZMA_MEMLIMIT = 32 * 1024 * 1024
+MAX_COMPRESSION_MEMBERS = 64
+
+# ── Shared Path & Text Decoding Helpers ──────────────────────────────
+
+_CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:[^']*)'[^']*'([^;\r\n]+)", re.IGNORECASE)
+_CD_FILENAME_QUOTED_RE = re.compile(r'filename\s*=\s*"([^"\r\n]+)"', re.IGNORECASE)
+_CD_FILENAME_PLAIN_RE = re.compile(r"filename\s*=\s*([^;\s\r\n\"']+)", re.IGNORECASE)
+
+
+def _normalize_path_str(path: str) -> str:
+    """URL-unquote (if caller passed raw), normalize backslashes, collapse '.' and '//' segments."""
+    if not path:
+        return ""
+    s = path.replace("\\", "/")
+    had_lead = s.startswith("/")
+    norm = posixpath.normpath(s)
+    if norm == ".":
+        return ""
+    if had_lead and not norm.startswith("/"):
+        norm = "/" + norm
+    return norm
+
+
+def _extract_candidate_paths(url: str, headers: list[tuple[str, str]]) -> list[str]:
+    """Extract normalized candidate file paths from URL path (URL-unquoted) and Content-Disposition."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_p: str) -> None:
+        if not raw_p:
+            return
+        unq = urllib.parse.unquote(raw_p)
+        norm = _normalize_path_str(unq)
+        for cand in (norm, unq.replace("\\", "/")):
+            c = cand.strip()
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.path:
+        _add(parsed.path)
+
+    for k, v in headers or ():
+        if k.lower() != "content-disposition":
+            continue
+        val = str(v or "")
+        for rx in (_CD_FILENAME_STAR_RE, _CD_FILENAME_QUOTED_RE, _CD_FILENAME_PLAIN_RE):
+            for m in rx.finditer(val):
+                _add(m.group(1).strip())
+
+    return out or [""]
+
+
+def _decode_artifact_text(raw: bytes) -> tuple[str, bool]:
+    """Decode text honoring UTF-16/UTF-32/UTF-8 BOMs instead of skipping on NUL bytes.
+
+    Returns (decoded_text, is_text_like).
+    """
+    if not raw:
+        return "", True
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace"), True
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace"), True
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace"), True
+    if b"\x00" not in raw[:2048]:
+        return raw.decode("utf-8", errors="replace"), True
+    # Detect BOM-less UTF-16 text (alternating NULs)
+    head = raw[:256]
+    if len(head) >= 16:
+        even_nuls = sum(1 for i in range(0, len(head), 2) if head[i] == 0)
+        odd_nuls = sum(1 for i in range(1, len(head), 2) if head[i] == 0)
+        half = len(head) // 2
+        if odd_nuls >= half * 0.7 and even_nuls <= half * 0.1:
+            return raw.decode("utf-16-le", errors="replace"), True
+        if even_nuls >= half * 0.7 and odd_nuls <= half * 0.1:
+            return raw.decode("utf-16-be", errors="replace"), True
+    return "", False
+
+
+def _is_valid_rfc1950_zlib(raw: bytes) -> bool:
+    """Validate any RFC 1950 zlib stream header (CINFO 0..7, CM=8, FCHECK mod 31 == 0)."""
+    if len(raw) < 2:
+        return False
+    cmf, flg = raw[0], raw[1]
+    if (cmf & 0x0F) != 8:
+        return False
+    if (cmf >> 4) > 7:
+        return False
+    return ((cmf << 8) | flg) % 31 == 0
+
+
+def _looks_like_lzma_alone(raw: bytes, path: str = "") -> bool:
+    """Heuristically validate legacy LZMA FORMAT_ALONE 13-byte header without false positives on text."""
+    if len(raw) < 13:
+        return False
+    props = raw[0]
+    if props >= 225:
+        return False
+    dict_size = struct.unpack("<I", raw[1:5])[0]
+    uncomp_size = struct.unpack("<Q", raw[5:13])[0]
+    # Standard LZMA dict_size is power of 2 (or 2^n + 2^(n-1)) between 4KB and 64MB
+    if not (4096 <= dict_size <= 64 * 1024 * 1024):
+        return False
+    lp = path.lower()
+    if lp.endswith((".lzma", ".tlz", ".tar.lzma")):
+        return True
+    # Strict structural check for extensionless streams: dict_size is power-of-2 and uncomp_size valid
+    is_pow2 = (dict_size & (dict_size - 1)) == 0
+    valid_usize = (uncomp_size == 0xFFFFFFFFFFFFFFFF) or (0 < uncomp_size <= 512 * 1024 * 1024)
+    return is_pow2 and valid_usize and (props == 0x5D)
+
+
+def _detect_compression_algo(raw: bytes, path: str = "", *, allow_extensionless_zlib: bool = True) -> str | None:
+    if len(raw) < 4:
+        return None
+    if raw[:3] == b"\x1f\x8b\x08":
+        return "gzip"
+    if raw[:3] == b"BZh" and len(raw) >= 4 and 0x31 <= raw[3] <= 0x39:
+        return "bz2"
+    if raw[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if _looks_like_lzma_alone(raw, path):
+        return "lzma_alone"
+    if _is_valid_rfc1950_zlib(raw):
+        if allow_extensionless_zlib or path.lower().endswith((".z", ".zlib", ".zz", ".deflate", ".pkl", ".joblib")):
+            return "zlib"
+    return None
+
+
+def _decompress_stream_bounded(
+    raw: bytes,
+    algo: str,
+    *,
+    max_bytes: int = MAX_STANDALONE_DECOMPRESSED,
+    sample_cap: int | None = None,
+    check_ratio: bool = True,
+) -> dict[str, Any]:
+    """Bounded multi-member decompressor for gzip, zlib, bz2, xz, and lzma_alone.
+
+    - Loops across concatenated multi-member streams via `unused_data` (up to MAX_COMPRESSION_MEMBERS).
+    - Decompresses in small 16 KB steps so valid prefix bytes are ALWAYS preserved even if a
+      trailing checksum or corrupted block raises an error mid-stream.
+    - Enforces both `max_bytes` and `MAX_DECOMPRESSION_RATIO` (ratio bomb detection).
+    """
+    in_size = max(1, len(raw))
+    out_cap = max_bytes if sample_cap is None else min(max_bytes, sample_cap)
+    out_buf = bytearray()
+    total_out = 0
+    truncated = False
+    is_bomb = False
+    corrupted = False
+    err_msg: str | None = None
+    members = 0
+    step_cap = 16 * 1024
+
+    def _new_decompressor():
+        if algo == "gzip":
+            return zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if algo == "zlib":
+            return zlib.decompressobj(zlib.MAX_WBITS)
+        if algo == "bz2":
+            return bz2.BZ2Decompressor()
+        if algo == "xz":
+            return lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=MAX_LZMA_MEMLIMIT)
+        if algo == "lzma_alone":
+            return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=MAX_LZMA_MEMLIMIT)
+        raise ValueError(f"Unsupported algo: {algo}")
+
+    remaining = raw
+    try:
+        while remaining and members < MAX_COMPRESSION_MEMBERS:
+            # Skip trailing NUL padding between/after gzip members if no valid next member header
+            if members > 0:
+                if algo == "gzip" and not remaining.startswith(b"\x1f\x8b\x08"):
+                    if remaining.strip(b"\x00"):
+                        corrupted = True
+                    break
+                if algo == "bz2" and not remaining.startswith(b"BZh"):
+                    if remaining.strip(b"\x00"):
+                        corrupted = True
+                    break
+                if algo == "xz" and not remaining.startswith(b"\xfd7zXZ\x00"):
+                    if remaining.strip(b"\x00"):
+                        corrupted = True
+                    break
+                if algo == "zlib" and not _is_valid_rfc1950_zlib(remaining):
+                    break
+                if algo == "lzma_alone":
+                    break
+
+            members += 1
+            dec = _new_decompressor()
+
+            if algo in ("gzip", "zlib"):
+                feed = remaining
+                while True:
+                    chunk = dec.decompress(feed, step_cap)
+                    feed = b""
+                    if chunk:
+                        total_out += len(chunk)
+                        if len(out_buf) < out_cap:
+                            out_buf.extend(chunk[: out_cap - len(out_buf)])
+                    if total_out > max_bytes:
+                        truncated = True
+                        if check_ratio:
+                            is_bomb = True
+                        break
+                    if check_ratio and total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
+                        truncated = True
+                        is_bomb = True
+                        break
+                    if dec.unconsumed_tail:
+                        feed = dec.unconsumed_tail
+                        continue
+                    if not dec.eof:
+                        # Incomplete/truncated compressed stream
+                        corrupted = True
+                    break
+                if truncated or is_bomb or corrupted:
+                    break
+                remaining = dec.unused_data
+            else:
+                # bz2 / xz / lzma_alone
+                feed = remaining
+                while True:
+                    chunk = dec.decompress(feed, max_length=step_cap)
+                    feed = b""
+                    if chunk:
+                        total_out += len(chunk)
+                        if len(out_buf) < out_cap:
+                            out_buf.extend(chunk[: out_cap - len(out_buf)])
+                    if total_out > max_bytes:
+                        truncated = True
+                        if check_ratio:
+                            is_bomb = True
+                        break
+                    if check_ratio and total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
+                        truncated = True
+                        is_bomb = True
+                        break
+                    if getattr(dec, "eof", False):
+                        break
+                    if not chunk and getattr(dec, "needs_input", False):
+                        corrupted = True
+                        break
+                    if not chunk:
+                        break
+                if truncated or is_bomb or corrupted:
+                    break
+                remaining = getattr(dec, "unused_data", b"")
+
+        if remaining and members >= MAX_COMPRESSION_MEMBERS:
+            truncated = True
+            is_bomb = True
+    except Exception as exc:
+        corrupted = True
+        err_msg = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    ratio = total_out / in_size
+    if check_ratio and (total_out > max_bytes or (total_out >= MIN_RATIO_CHECK_BYTES and ratio >= MAX_DECOMPRESSION_RATIO)):
+        is_bomb = True
+
+    return {
+        "data": bytes(out_buf),
+        "total_out": total_out,
+        "truncated": truncated,
+        "is_bomb": is_bomb,
+        "corrupted": corrupted,
+        "error": err_msg,
+        "members": members,
+        "ratio": ratio,
+    }
+
 
 # ── Class 1: Git Config & Hooks ──────────────────────────────────────
 
 _GIT_SECTION_RE = re.compile(
-    r"^\s*\[\s*(core|remote|filter|diff|merge|credential|alias|uploadpack|receivepack|http|url|include|includeif|sequence|gpg)\b[^\]]*\]",
+    r"^[ \t]*\[[ \t]*(core|remote|filter|diff|difftool|merge|mergetool|credential|alias|"
+    r"uploadpack|receivepack|http|url|include|includeif|sequence|gpg|pager|protocol)\b[^\]]*\]",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -94,54 +382,120 @@ _GIT_DANGEROUS_KEYS = {
     "alternaterefscommand",
 }
 
-_GIT_KEYVAL_RE = re.compile(r"^(\s*)([A-Za-z0-9_.\-]+)(\s*=\s*)(.*)$")
+_GIT_KEYVAL_RE = re.compile(r"^([ \t]*)([A-Za-z0-9_.\-]+)([ \t]*=[ \t]*)(.*)$")
+# Matches a git section header `[sec]` or `[sec "sub\"sec]tion"]` respecting double-quoted subsections
+_GIT_HEADER_TOKEN_RE = re.compile(
+    r"""^([ \t]*\[[ \t]*([A-Za-z0-9.\-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?[ \t]*\])(.*)$"""
+)
+
+
+def _is_git_config_path(norm_path: str) -> bool:
+    p = norm_path.lower()
+    base = posixpath.basename(p)
+    if base in (".gitconfig", ".gitmodules"):
+        return True
+    if p.endswith("/.git/config") or p == ".git/config" or p.endswith("/git/config"):
+        return True
+    # Submodule configs: .git/modules/<name>/config
+    if re.search(r"(?:^|/)\.git/modules/.+/config$", p):
+        return True
+    # Bare repository configs: <repo>.git/config
+    if re.search(r"(?:^|/)[^/]+\.git/config$", p):
+        return True
+    return False
+
+
+def _is_git_hook_path(norm_path: str) -> bool:
+    p = norm_path.lower()
+    if p.endswith(".sample"):
+        return False
+    if "/.git/hooks/" in f"/{p}":
+        return True
+    if re.search(r"(?:^|/)\.git/modules/.+/hooks/[^/]+$", p):
+        return True
+    if re.search(r"(?:^|/)[^/]+\.git/hooks/[^/]+$", p):
+        return True
+    return False
 
 
 def _looks_like_git_config(path: str, text: str) -> bool:
-    p = path.lower()
-    if p.endswith("/.git/config") or p == ".git/config" or p.endswith("/git/config") or p.endswith("/.gitmodules"):
+    norm_p = _normalize_path_str(path).lower()
+    if _is_git_config_path(norm_p):
         return True
-    if _GIT_SECTION_RE.search(text[:8192]):
-        # Require at least two git-style markers or a known dangerous key to avoid INI false positives
-        if len(_GIT_SECTION_RE.findall(text[:8192])) >= 2:
+    head = text[:16_384]
+    if _GIT_SECTION_RE.search(head):
+        if len(_GIT_SECTION_RE.findall(head)) >= 2:
             return True
-        if re.search(r"\b(?:repositoryformatversion|filemode|bare\s*=|fsmonitor|sshCommand|hooksPath|textconv|smudge)\b", text[:8192], re.I):
+        if re.search(
+            r"\b(?:repositoryformatversion|filemode|bare\s*=|fsmonitor|sshCommand|hooksPath|"
+            r"textconv|smudge|credential|difftool|mergetool|\[pager\]|\[protocol)\b",
+            head,
+            re.I,
+        ):
             return True
     return False
 
 
-def _scan_git_config_pair(text: str, location: str = ".git/config") -> tuple[list[dict], str, str]:
-    """Scan a .git/config file for RCE directives.
+def _unfold_git_continuations(text: str) -> list[str]:
+    """Unfold git-config(1) backslash-newline continuations into logical lines."""
+    raw_lines = text.splitlines()
+    logical: list[str] = []
+    buf = ""
+    for ln in raw_lines:
+        # Count trailing backslashes; odd count means line continuation
+        stripped_r = ln.rstrip("\r")
+        bs = 0
+        idx = len(stripped_r) - 1
+        while idx >= 0 and stripped_r[idx] == "\\":
+            bs += 1
+            idx -= 1
+        if bs % 2 == 1:
+            buf += stripped_r[:-1]
+        else:
+            if buf:
+                logical.append(buf + stripped_r)
+                buf = ""
+            else:
+                logical.append(stripped_r)
+    if buf:
+        logical.append(buf)
+    return logical
 
-    Returns (findings, sanitized_text_for_client, stage1_scan_text_without_synthetic_banners).
-    """
+
+def _scan_git_config_pair(text: str, location: str = ".git/config") -> tuple[list[dict], str, str]:
+    """Scan a .git/config file for RCE directives (handling continuations, quoted subsections,
+    multi-section lines, pager.<cmd>, global protocol.allow, and difftool/mergetool.*.path)."""
     findings: list[dict] = []
     out_lines: list[str] = []
     scan_lines: list[str] = []
     current_section = ""
-    skip_continuation = False
 
-    for line in text.splitlines():
-        if skip_continuation:
-            # Drop backslash continuation lines belonging to a sanitized dangerous directive
-            out_lines.append("# [GATENX SANITIZED: continuation line removed]")
-            scan_lines.append("")
-            skip_continuation = line.rstrip().endswith("\\")
-            continue
+    logical_lines = _unfold_git_continuations(text)
 
-        sec_m = re.match(r"^(\s*\[\s*([^\]]+)\])(.*)$", line)
-        if sec_m:
-            sec_header, sec_name, remainder = sec_m.group(1), sec_m.group(2), sec_m.group(3)
-            current_section = sec_name.strip().lower()
-            rem_stripped = remainder.strip()
-            if not rem_stripped or rem_stripped.startswith(("#", ";")):
-                out_lines.append(line)
-                scan_lines.append(line)
-                continue
-            # Inline `[section] key = value` on the same line (valid in Git!) — inspect remainder
-            out_lines.append(sec_header)
-            scan_lines.append(sec_header)
+    for orig_line in logical_lines:
+        line = orig_line
+        # Consume one or more `[section "sub"]` headers that may appear on the same line
+        header_emitted = False
+        while True:
+            hm = _GIT_HEADER_TOKEN_RE.match(line)
+            if not hm:
+                break
+            hdr_text, sec_base, sec_sub, remainder = hm.group(1), hm.group(2), hm.group(3), hm.group(4)
+            current_section = f"{sec_base.lower()} {sec_sub.lower()}" if sec_sub else sec_base.lower()
+            out_lines.append(hdr_text)
+            scan_lines.append(hdr_text)
+            header_emitted = True
             line = remainder
+            rem_s = line.strip()
+            if not rem_s or rem_s.startswith(("#", ";")):
+                line = ""
+                break
+
+        if not line:
+            if not header_emitted:
+                out_lines.append(orig_line)
+                scan_lines.append(orig_line)
+            continue
 
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")):
@@ -151,22 +505,32 @@ def _scan_git_config_pair(text: str, location: str = ".git/config") -> tuple[lis
 
         kv = _GIT_KEYVAL_RE.match(line)
         if kv:
-            indent, raw_key, sep, val = kv.groups()
+            indent, raw_key, _sep, val = kv.groups()
             key_norm = raw_key.lower().replace("-", "").replace("_", "")
             val_stripped = val.strip().strip('"').strip("'")
-            is_shell_alias = current_section.startswith("alias") and val_stripped.startswith("!")
-            is_include_path = (current_section == "include" or current_section.startswith("includeif")) and key_norm == "path"
-            is_ext_protocol = current_section.startswith("protocol") and "ext" in current_section and key_norm == "allow" and val_stripped.lower() == "always"
-            is_dangerous_key = (key_norm in _GIT_DANGEROUS_KEYS) or is_include_path or is_ext_protocol
-            # Avoid false positive on benign single-token `helper = cache|store|osxkeychain` (reject extra args / shell metachars)
-            if key_norm == "helper" and current_section.startswith("credential"):
+            sec_head = current_section.split(" ", 1)[0]
+
+            is_shell_alias = sec_head == "alias" and val_stripped.startswith("!")
+            is_include_path = sec_head in ("include", "includeif") and key_norm == "path"
+            is_tool_path = sec_head in ("difftool", "mergetool") and key_norm == "path"
+            is_protocol_allow = sec_head == "protocol" and key_norm == "allow" and val_stripped.lower() == "always"
+            is_pager_section = sec_head == "pager" and val_stripped.lower() not in ("false", "0", "no", "off", "true", "1", "yes", "on", "less", "cat")
+            is_dangerous_key = (
+                (key_norm in _GIT_DANGEROUS_KEYS)
+                or is_include_path
+                or is_tool_path
+                or is_protocol_allow
+                or is_pager_section
+            )
+
+            # Avoid false positive on benign single-token `helper = cache|store|osxkeychain`
+            if key_norm == "helper" and sec_head == "credential":
                 safe_helpers = {"cache", "store", "osxkeychain", "manager", "manager-core", "wincred", "libsecret", ""}
                 if val_stripped.lower() in safe_helpers:
                     is_dangerous_key = False
-            # Avoid false positive on benign boolean/standard viewer values
             if key_norm == "fsmonitor" and val_stripped.lower() in ("false", "0", "no", "off", "true"):
                 is_dangerous_key = False
-            elif key_norm in ("pager", "editor") and val_stripped.lower() in ("false", "0", "no", "off", "less", "cat", "vim", "nano"):
+            elif key_norm in ("pager", "editor") and sec_head != "pager" and val_stripped.lower() in ("false", "0", "no", "off", "less", "cat", "vim", "nano"):
                 is_dangerous_key = False
 
             if is_dangerous_key or is_shell_alias:
@@ -180,7 +544,6 @@ def _scan_git_config_pair(text: str, location: str = ".git/config") -> tuple[lis
                 })
                 out_lines.append(f"{indent}# [GATENX SANITIZED: removed dangerous {reason}]")
                 scan_lines.append("")
-                skip_continuation = line.rstrip().endswith("\\")
                 continue
 
         out_lines.append(line)
@@ -198,7 +561,7 @@ def scan_git_config(text: str, location: str = ".git/config") -> tuple[list[dict
     return findings, sanitized
 
 
-# ── Class 2A: Python Pickle (Raw, Compressed, Obfuscated, SQLite) ────
+# ── Class 2A: Python Pickle (Raw, Multi-Object, Compressed, NumPy .npy, SQLite) ──
 
 _PICKLE_EXEC_OPCODES = frozenset({
     "REDUCE",
@@ -230,54 +593,68 @@ _SAFE_PICKLE_MODULES = frozenset({
 
 _LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_NUMPY_MAGIC = b"\x93NUMPY"
+
+
+def _maybe_decompress_blob_checked(raw: bytes, path: str = "") -> tuple[bytes, str | None, bool, bool]:
+    """Bounded multi-member decompression returning (data, algo, truncated, corrupted)."""
+    algo = _detect_compression_algo(raw, path, allow_extensionless_zlib=True)
+    if not algo:
+        return raw, None, False, False
+    res = _decompress_stream_bounded(
+        raw,
+        algo,
+        max_bytes=MAX_PICKLE_SCAN_BYTES,
+        sample_cap=MAX_PICKLE_SCAN_BYTES,
+        check_ratio=False,
+    )
+    if res["data"]:
+        return res["data"], algo, bool(res["truncated"]), bool(res["corrupted"])
+    return raw, (algo if res["corrupted"] else None), bool(res["truncated"]), bool(res["corrupted"])
 
 
 def _maybe_decompress_blob(raw: bytes) -> tuple[bytes, str | None]:
-    """Attempt bounded decompression for zlib, gzip, bz2, lzma. Returns (bytes, algo)."""
-    if len(raw) < 4:
-        return raw, None
-    try:
-        if raw[:2] == b"\x1f\x8b":
-            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            return dec.decompress(raw, MAX_PICKLE_SCAN_BYTES), "gzip"
-        if raw[:2] in (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda"):
-            dec = zlib.decompressobj(zlib.MAX_WBITS)
-            return dec.decompress(raw, MAX_PICKLE_SCAN_BYTES), "zlib"
-        if raw[:3] == b"BZh":
-            dec = bz2.BZ2Decompressor()
-            return dec.decompress(raw, MAX_PICKLE_SCAN_BYTES), "bz2"
-        if raw[:6] == b"\xfd7zXZ\x00":
-            dec = lzma.LZMADecompressor()
-            return dec.decompress(raw, MAX_PICKLE_SCAN_BYTES), "lzma"
-    except Exception:
-        return raw, None
-    return raw, None
+    """Backwards-compatible wrapper returning (bytes, algo)."""
+    data, algo, _, _ = _maybe_decompress_blob_checked(raw)
+    return data, algo
 
 
 def _looks_like_pickle_stream(data: bytes) -> bool:
-    if len(data) < 4:
+    if len(data) < 3:
         return False
     # Binary pickle protocols 2..5: \x80\x02 .. \x80\x05
     if data[0] == 0x80 and 2 <= data[1] <= 5:
         return True
+    sample = data[:65_536]
+    # Headerless binary pickle (proto 2+ opcodes like SHORT_BINUNICODE \x8c, BINUNICODE \x58,
+    # EMPTY_TUPLE ), EMPTY_DICT }, EMPTY_LIST ], STACK_GLOBAL \x93, EXT1..4 \x82..\x84)
+    if data[0] in (0x8C, 0x8E, 0x58, 0x55, 0x28, 0x29, 0x7D, 0x5D, 0x93, 0x82, 0x83, 0x84, 0x4B, 0x4D, 0x4A):
+        if b"\x93" in sample and (b"R" in sample or b"b" in sample or b"." in sample):
+            return True
     # Protocol 0 / 1 ASCII pickle (may start with GLOBAL 'c', INST 'i', MARK '(',
-    # or leading scalar/container ops followed by GLOBAL/INST and a STOP '.' opcode)
-    if data[:1] in (b"c", b"(", b")", b"}", b"]", b"S", b"I", b"F", b"L", b"K", b"N", b"V", b"i"):
-        sample = data[:65536]
+    # or leading scalar/container/unicode/string ops followed by GLOBAL/INST/REDUCE/STOP)
+    if data[:1] in (b"c", b"(", b")", b"}", b"]", b"S", b"I", b"F", b"L", b"K", b"N", b"V", b"i", b"p", b"q", b"X", b"U"):
         if b"." in sample and re.search(
-            rb"(?:^|[\n}\]()0Ntldsaep])[ci][A-Za-z_][A-Za-z0-9_.]*\n[A-Za-z_][A-Za-z0-9_.]*\n", sample
+            rb"(?:^|[\n}\]()0Ntldsaepq\x00-\x1f])[ci][A-Za-z_][A-Za-z0-9_.]*\n[A-Za-z_][A-Za-z0-9_.]*\n",
+            sample,
         ):
             return True
     return False
 
 
-def analyze_pickle_bytes(raw: bytes, location: str = "body") -> tuple[bool, bool, str]:
-    """Inspect bytes using stdlib `pickletools.genops`.
+def analyze_pickle_bytes(
+    raw: bytes,
+    location: str = "body",
+    *,
+    truncated: bool = False,
+) -> tuple[bool, bool, str]:
+    """Inspect single or concatenated multi-object pickle streams via stdlib `pickletools.genops`.
 
-    Returns:
-      (is_valid_pickle, has_exec_opcodes, detail_summary)
+    Loops past every `STOP` opcode to catch multi-object payloads (such as PyTorch legacy
+    checkpoints where object #1 is benign metadata and object #2 is RCE), and fails closed
+    on truncated large streams (fixing >= off-by-one) or unparsed trailing bytes.
     """
-    was_truncated = len(raw) > MAX_PICKLE_SCAN_BYTES
+    was_truncated = bool(truncated) or (len(raw) >= MAX_PICKLE_SCAN_BYTES)
     data = raw[:MAX_PICKLE_SCAN_BYTES]
     if not _looks_like_pickle_stream(data):
         return False, False, ""
@@ -285,41 +662,75 @@ def analyze_pickle_bytes(raw: bytes, location: str = "body") -> tuple[bool, bool
     exec_ops: list[str] = []
     dangerous_globals: list[str] = []
     op_count = 0
-    saw_stop = False
+    streams_parsed = 0
+    offset = 0
+    n = len(data)
+    is_proto2_plus = bool(data and data[0] == 0x80 and 2 <= data[1] <= 5)
 
-    try:
-        for opcode, arg, _pos in pickletools.genops(data):
-            op_count += 1
-            if op_count > MAX_PICKLE_OPS:
-                exec_ops.append("EXCESSIVE_OPS")
-                break
-            name = opcode.name
-            if name in _PICKLE_EXEC_OPCODES:
-                if name not in exec_ops:
-                    exec_ops.append(name)
-            elif name == "GLOBAL" and isinstance(arg, str):
-                mod = arg.split(" ", 1)[0].split(".", 1)[0].lower()
-                if mod in _DANGEROUS_PICKLE_MODULES or mod not in _SAFE_PICKLE_MODULES:
-                    if len(dangerous_globals) < 5:
-                        dangerous_globals.append(arg[:60])
-            elif name == "STOP":
-                saw_stop = True
-                break
-    except Exception:
-        # Fail closed if a valid binary pickle exceeded our scan cap before STOP (prevents >512KB padding bypass)
-        if was_truncated and data[0] == 0x80 and 2 <= data[1] <= 5 and op_count >= 1:
-            exec_ops.append("TRUNCATED_LARGE_PICKLE")
-        elif not exec_ops and not dangerous_globals:
-            return False, False, ""
+    while offset < n:
+        slice_data = data[offset:]
+        saw_stop = False
+        stop_end = offset
+        local_ops = 0
+        try:
+            for opcode, arg, pos in pickletools.genops(slice_data):
+                op_count += 1
+                local_ops += 1
+                if op_count > MAX_PICKLE_OPS:
+                    if "EXCESSIVE_OPS" not in exec_ops:
+                        exec_ops.append("EXCESSIVE_OPS")
+                    offset = n
+                    break
+                name = opcode.name
+                if name in _PICKLE_EXEC_OPCODES:
+                    if name not in exec_ops:
+                        exec_ops.append(name)
+                elif name == "GLOBAL" and isinstance(arg, str):
+                    mod = arg.split(" ", 1)[0].split(".", 1)[0].lower()
+                    if mod in _DANGEROUS_PICKLE_MODULES or mod not in _SAFE_PICKLE_MODULES:
+                        if len(dangerous_globals) < 5:
+                            dangerous_globals.append(arg[:60])
+                elif name == "STOP":
+                    saw_stop = True
+                    streams_parsed += 1
+                    stop_end = offset + pos + 1
+                    break
+        except Exception:
+            if was_truncated and (is_proto2_plus or streams_parsed > 0 or local_ops >= 2):
+                if "TRUNCATED_LARGE_PICKLE" not in exec_ops:
+                    exec_ops.append("TRUNCATED_LARGE_PICKLE")
+            elif streams_parsed > 0:
+                # Non-empty trailing bytes after a valid pickle STOP failed to parse -> fail closed!
+                if "TRAILING_UNPARSED_BYTES" not in exec_ops:
+                    exec_ops.append("TRAILING_UNPARSED_BYTES")
+            elif not exec_ops and not dangerous_globals:
+                return False, False, ""
+            break
 
-    if not saw_stop and was_truncated and data[0] == 0x80 and 2 <= data[1] <= 5 and not exec_ops:
-        exec_ops.append("TRUNCATED_LARGE_PICKLE")
+        if not saw_stop:
+            if was_truncated and (is_proto2_plus or streams_parsed > 0 or local_ops >= 2):
+                if "TRUNCATED_LARGE_PICKLE" not in exec_ops:
+                    exec_ops.append("TRUNCATED_LARGE_PICKLE")
+            elif streams_parsed > 0 and slice_data.strip(b"\x00\r\n "):
+                if "TRAILING_INCOMPLETE_PICKLE" not in exec_ops:
+                    exec_ops.append("TRAILING_INCOMPLETE_PICKLE")
+            break
 
-    if not saw_stop and op_count < 3 and not exec_ops and not dangerous_globals:
+        # Advance past STOP to inspect any concatenated follow-up pickle objects
+        offset = stop_end
+        if offset >= n:
+            break
+        # Ignore harmless trailing NUL/whitespace only if nothing else follows
+        if not data[offset:].strip(b"\x00\r\n "):
+            break
+
+    if streams_parsed == 0 and op_count < 3 and not exec_ops and not dangerous_globals:
         return False, False, ""
 
     has_exec = bool(exec_ops or dangerous_globals)
     parts: list[str] = []
+    if streams_parsed > 1:
+        parts.append(f"streams={streams_parsed}")
     if exec_ops:
         parts.append(f"opcodes={','.join(exec_ops[:6])}")
     if dangerous_globals:
@@ -328,8 +739,85 @@ def analyze_pickle_bytes(raw: bytes, location: str = "body") -> tuple[bool, bool
     return True, has_exec, summary
 
 
+def _scan_numpy_npy(raw: bytes, location: str) -> list[dict]:
+    """Unwrap NumPy `.npy` v1/v2/v3 header and inspect object-array pickle payloads (fail-closed)."""
+    if not raw.startswith(_NUMPY_MAGIC):
+        return []
+    if len(raw) < 12:
+        return [{
+            "vector": "pickle_payload",
+            "class": "class2_implicit_exec",
+            "severity": "high",
+            "detail": f"Malformed/truncated NumPy .npy header in {location}",
+            "location": location,
+            "has_exec": True,
+        }]
+    major, minor = raw[6], raw[7]
+    try:
+        if major == 1:
+            hdr_len = struct.unpack("<H", raw[8:10])[0]
+            hdr_start = 10
+        elif major in (2, 3):
+            hdr_len = struct.unpack("<I", raw[8:12])[0]
+            hdr_start = 12
+        else:
+            return [{
+                "vector": "pickle_payload",
+                "class": "class2_implicit_exec",
+                "severity": "high",
+                "detail": f"Unsupported NumPy .npy version {major}.{minor} in {location}",
+                "location": location,
+                "has_exec": True,
+            }]
+    except struct.error:
+        return [{
+            "vector": "pickle_payload",
+            "class": "class2_implicit_exec",
+            "severity": "high",
+            "detail": f"Corrupted NumPy .npy header in {location}",
+            "location": location,
+            "has_exec": True,
+        }]
+
+    payload_offset = hdr_start + hdr_len
+    if hdr_len > 65_536 or payload_offset > len(raw):
+        return [{
+            "vector": "pickle_payload",
+            "class": "class2_implicit_exec",
+            "severity": "high",
+            "detail": f"Invalid NumPy .npy header length ({hdr_len}) in {location}",
+            "location": location,
+            "has_exec": True,
+        }]
+
+    hdr_str = raw[hdr_start:payload_offset].decode("latin-1", errors="replace")
+    is_object_dtype = bool(re.search(r"['\"]descr['\"]\s*:\s*['\"][|<>]?O['\"]", hdr_str))
+    payload = raw[payload_offset:]
+    if is_object_dtype or _looks_like_pickle_stream(payload):
+        is_pkl, has_exec, detail = analyze_pickle_bytes(payload, f"{location} (numpy-object-array)")
+        if is_pkl:
+            return [{
+                "vector": "pickle_payload",
+                "class": "class2_implicit_exec",
+                "severity": "critical" if (has_exec or is_object_dtype) else "medium",
+                "detail": f"NumPy .npy object array containing {detail}",
+                "location": location,
+                "has_exec": bool(has_exec or is_object_dtype),
+            }]
+        if is_object_dtype:
+            return [{
+                "vector": "pickle_payload",
+                "class": "class2_implicit_exec",
+                "severity": "critical",
+                "detail": f"NumPy .npy object-dtype array (uses pickle.load on np.load) in {location}",
+                "location": location,
+                "has_exec": True,
+            }]
+    return []
+
+
 def scan_pickle_blob(raw: bytes, url_path: str = "", location: str = "body") -> list[dict]:
-    """Scan raw, compressed, or SQLite-embedded bytes for Python pickle execution payloads."""
+    """Scan raw, NumPy .npy, compressed, LZ4, or SQLite-embedded bytes for Python pickle payloads."""
     findings: list[dict] = []
     if not raw:
         return findings
@@ -337,29 +825,62 @@ def scan_pickle_blob(raw: bytes, url_path: str = "", location: str = "body") -> 
     lower_path = url_path.lower()
     pickle_ext = lower_path.endswith((".pkl", ".pickle", ".joblib", ".dill", ".cloudpickle"))
 
-    # LZ4-compressed pickle/model (stdlib has no lz4 decompressor — fail-closed on pickle extensions)
-    if raw[:4] == _LZ4_FRAME_MAGIC and (pickle_ext or lower_path.endswith((".lz4", ".model"))):
+    # NumPy .npy container (standalone or archive member)
+    if raw.startswith(_NUMPY_MAGIC) or lower_path.endswith(".npy"):
+        npy_f = _scan_numpy_npy(raw, location)
+        if npy_f:
+            return npy_f
+        if lower_path.endswith(".npy") and not raw.startswith(_NUMPY_MAGIC):
+            return [{
+                "vector": "pickle_payload",
+                "class": "class2_implicit_exec",
+                "severity": "high",
+                "detail": f"Opaque/non-standard .npy artifact in {location}",
+                "location": location,
+                "has_exec": True,
+            }]
+        return []
+
+    # LZ4-compressed pickle/model (stdlib has no lz4 decompressor — fail-closed)
+    if raw[:4] == _LZ4_FRAME_MAGIC and (pickle_ext or lower_path.endswith((".lz4", ".model")) or location.startswith("archive:")):
         findings.append({
             "vector": "pickle_payload",
             "class": "class2_implicit_exec",
             "severity": "critical",
             "detail": f"LZ4-compressed serialized model/pickle ({location}) cannot be safely unpickled",
             "location": location,
+            "has_exec": True,
         })
         return findings
 
-    # SQLite database (e.g. Celery result backend or shelve DB) with embedded pickle blobs
+    # SQLite database (e.g. Celery result backend or shelve DB) with embedded raw/compressed/proto0 pickles
     if raw[:16] == _SQLITE_MAGIC:
-        scanned_offsets = 0
+        parsed_attempts = 0
+        max_attempts = 64
         idx = 16
         limit = min(len(raw), MAX_PICKLE_SCAN_BYTES)
-        while idx < limit and scanned_offsets < 20:
+        while idx < limit:
             pos = raw.find(b"\x80", idx, limit)
-            if pos == -1 or pos + 4 >= limit:
+            if pos == -1 or pos + 3 >= limit:
                 break
             if 2 <= raw[pos + 1] <= 5:
-                scanned_offsets += 1
-                is_pkl, has_exec, detail = analyze_pickle_bytes(raw[pos:pos + 65536], f"{location}@0x{pos:x}")
+                parsed_attempts += 1
+                if parsed_attempts > max_attempts:
+                    findings.append({
+                        "vector": "pickle_payload",
+                        "class": "class2_implicit_exec",
+                        "severity": "high",
+                        "detail": f"SQLite database exceeded pickle candidate inspection limit in {location}",
+                        "location": location,
+                        "has_exec": True,
+                    })
+                    return findings
+                slice_len = min(131_072, len(raw) - pos)
+                is_pkl, has_exec, detail = analyze_pickle_bytes(
+                    raw[pos:pos + slice_len],
+                    f"{location}@0x{pos:x}",
+                    truncated=(pos + slice_len < len(raw) and slice_len >= 131_072),
+                )
                 if is_pkl and has_exec:
                     findings.append({
                         "vector": "pickle_payload",
@@ -367,29 +888,71 @@ def scan_pickle_blob(raw: bytes, url_path: str = "", location: str = "body") -> 
                         "severity": "critical",
                         "detail": f"Embedded executable {detail} inside SQLite database",
                         "location": f"{location}@0x{pos:x}",
+                        "has_exec": True,
                     })
+                    return findings
+            # Always advance by +1 (not +2!) so consecutive 0x80 0x80 0x04 never skips 0x80 0x04
+            idx = pos + 1
+
+        # Also scan SQLite blobs for embedded compressed pickles (gzip/zlib/bz2/xz) or proto-0 GLOBAL
+        for magic in (b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ\x00", b"\x78\x9c", b"\x78\xda"):
+            s_idx = 16
+            hits_m = 0
+            while s_idx < limit and hits_m < 16:
+                mpos = raw.find(magic, s_idx, limit)
+                if mpos == -1:
                     break
-            idx = pos + 2
+                hits_m += 1
+                dec_b, algo_b, tr_b, _ = _maybe_decompress_blob_checked(raw[mpos:mpos + 131_072])
+                if algo_b and dec_b:
+                    is_pkl, has_exec, detail = analyze_pickle_bytes(dec_b, f"{location}@0x{mpos:x}", truncated=tr_b)
+                    if is_pkl and has_exec:
+                        findings.append({
+                            "vector": "pickle_payload",
+                            "class": "class2_implicit_exec",
+                            "severity": "critical",
+                            "detail": f"Embedded {algo_b}-compressed executable {detail} inside SQLite database",
+                            "location": f"{location}@0x{mpos:x}",
+                            "has_exec": True,
+                        })
+                        return findings
+                s_idx = mpos + 1
+
+        for m0 in re.finditer(rb"c([A-Za-z_][A-Za-z0-9_.]*)\n([A-Za-z_][A-Za-z0-9_.]*)\n", raw[16:limit]):
+            mpos = 16 + m0.start()
+            is_pkl, has_exec, detail = analyze_pickle_bytes(raw[mpos:mpos + 32_768], f"{location}@0x{mpos:x}")
+            if is_pkl and has_exec:
+                findings.append({
+                    "vector": "pickle_payload",
+                    "class": "class2_implicit_exec",
+                    "severity": "critical",
+                    "detail": f"Embedded proto-0 executable {detail} inside SQLite database",
+                    "location": f"{location}@0x{mpos:x}",
+                    "has_exec": True,
+                })
+                return findings
         return findings
 
-    # Direct or zlib/gzip/bz2/lzma-wrapped pickle
+    # Direct or compressed (gzip/zlib/bz2/xz/lzma-alone, multi-member) pickle
     candidate = raw
     algo = None
+    dec_truncated = False
+    dec_corrupted = False
     if not _looks_like_pickle_stream(candidate):
-        decompressed, algo = _maybe_decompress_blob(candidate)
+        decompressed, algo, dec_truncated, dec_corrupted = _maybe_decompress_blob_checked(candidate, lower_path)
         if algo and decompressed:
             candidate = decompressed
 
-    is_pkl, has_exec, detail = analyze_pickle_bytes(candidate, location)
+    is_pkl, has_exec, detail = analyze_pickle_bytes(candidate, location, truncated=dec_truncated)
     if is_pkl:
         wrap = f" [{algo}-compressed]" if algo else ""
         findings.append({
             "vector": "pickle_payload",
             "class": "class2_implicit_exec",
-            "severity": "critical" if has_exec else "medium",
-            "detail": f"{detail}{wrap}",
+            "severity": "critical" if (has_exec or dec_corrupted) else "medium",
+            "detail": f"{detail}{wrap}" + (" [corrupted-trailer]" if dec_corrupted else ""),
             "location": location,
-            "has_exec": has_exec,
+            "has_exec": bool(has_exec or dec_corrupted),
         })
     elif pickle_ext and len(raw) >= 4:
         # Unknown/corrupted binary served with .pkl/.joblib extension
@@ -405,19 +968,20 @@ def scan_pickle_blob(raw: bytes, url_path: str = "", location: str = "body") -> 
     return findings
 
 
-# ── Class 2B: Inline Wire Pickles (Stateful Form / Cookies / Cursors) ──
+# ── Class 2B: Inline Wire Pickles (Stateful Form / Cookies / All Headers / Cursors) ──
 
-# Base64 prefixes for pickle proto 2-5 (\x80\x02..\x80\x05 -> gA[I-X]),
-# zlib (\x78\x9c -> eJ[w-z], \x78\xda -> eN[o-r], \x78\x01 -> eA[E-H], \x78\x5e -> eF[4-7]),
-# gzip (\x1f\x8b\x08 -> H4sI), bz2 (BZh -> Qlpo), and xz/lzma (\xfd7zXZ -> /Td6WFo).
+# Broad base64 prefix regex covering:
+# - pickle proto 2-5 (\x80\x02..\x80\x05 -> gA[I-X])
+# - RFC 1950 zlib streams (CINFO 0..7 -> CA,GA,KA,OA,SA,WA,aA,eA,eF,eJ,eN, etc. + common eJ/eN/eA/eF)
+# - gzip (\x1f\x8b\x08 -> H4sI), bz2 (BZh -> Qlpo), xz (\xfd7zXZ -> /Td6WFo or _Td6WFo)
+# - proto 0 GLOBAL starting with c<mod>\n (Y29z / Y3N1 / Y3Bv / Y2J1)
 _INLINE_B64_RE = re.compile(
-    r"(?<![A-Za-z0-9+/_-])((?:gA[I-X]|eJ[w-z]|eN[o-r]|eA[E-H]|eF[4-7]|H4sI|Qlpo|/Td6WFo)[A-Za-z0-9+/=_-]{16,8192})"
+    r"(?<![A-Za-z0-9+/])((?:gA[I-X]|H4sI|Qlpo|[/,_]Td6WFo|e[A-Za-z0-9+/_-]{2}|[CGKOSWae][AEIMQUYcgkosw048][A-Za-z0-9+/_-]|Y29z|Y3N1|Y3Bv|Y2J1)[A-Za-z0-9+/=_-]{16,65536})"
 )
 
 
 def _decode_b64_candidate(token: str) -> bytes | None:
-    s = urllib.parse.unquote(token).strip()
-    # Normalize urlsafe base64
+    s = "".join(urllib.parse.unquote(token).split())
     s = s.replace("-", "+").replace("_", "/")
     pad = (-len(s)) % 4
     if pad:
@@ -432,68 +996,107 @@ def _scan_inline_pickles_pair(
     text: str,
     headers: list[tuple[str, str]],
 ) -> tuple[list[dict], str, set[str], list[tuple[str, str]]]:
-    """Detect (and optionally sanitize) base64/zlib-encoded pickles in HTML/JSON/Set-Cookie.
+    """Detect (and optionally sanitize) base64/compressed-base64 pickles across ALL headers and body.
 
-    Returns (findings, sanitized_text, tokens_to_strip, sanitized_headers).
+    Fails closed when MAX_INLINE_CANDIDATES is exhausted with remaining matches, propagates
+    regex-cap truncation into analyze_pickle_bytes(), and guarantees offending headers are
+    always replaced even when exact percent-encoded string replacement doesn't match.
     """
     findings: list[dict] = []
     seen_tokens: set[str] = set()
     tokens_to_strip: set[str] = set()
-
+    hostile_header_indices: set[int] = set()
     decoded_checked = 0
+    budget_exhausted = False
 
-    def _inspect_token(tok: str, loc: str) -> None:
-        nonlocal decoded_checked
-        if tok in seen_tokens or decoded_checked >= MAX_INLINE_CANDIDATES:
+    def _inspect_token(tok: str, loc: str, hdr_idx: int | None = None) -> None:
+        nonlocal decoded_checked, budget_exhausted
+        if tok in seen_tokens:
+            if tok in tokens_to_strip and hdr_idx is not None:
+                hostile_header_indices.add(hdr_idx)
+            return
+        if decoded_checked >= MAX_INLINE_CANDIDATES:
+            budget_exhausted = True
             return
         seen_tokens.add(tok)
         decoded = _decode_b64_candidate(tok)
         if not decoded or len(decoded) < 4:
             return
+        tok_truncated = len(tok) >= MAX_INLINE_TOKEN_LEN
         inner = decoded
         algo = None
+        dec_trunc = tok_truncated
+        dec_corr = False
         if not _looks_like_pickle_stream(inner):
-            decompressed, algo = _maybe_decompress_blob(inner)
+            decompressed, algo, d_tr, d_cor = _maybe_decompress_blob_checked(inner)
             if algo and decompressed:
                 inner = decompressed
+                dec_trunc = dec_trunc or d_tr
+                dec_corr = d_cor
             else:
                 return
         decoded_checked += 1
-        is_pkl, has_exec, detail = analyze_pickle_bytes(inner, loc)
+        is_pkl, has_exec, detail = analyze_pickle_bytes(inner, loc, truncated=dec_trunc)
         if is_pkl:
             wrap = f" ({algo}+base64)" if algo else " (base64)"
+            is_bad = bool(has_exec or dec_corr)
             findings.append({
                 "vector": "inline_pickle",
                 "class": "class2_implicit_exec",
-                "severity": "critical" if has_exec else "medium",
+                "severity": "critical" if is_bad else "medium",
                 "detail": f"Inline serialized {detail}{wrap}",
                 "location": loc,
-                "has_exec": has_exec,
+                "has_exec": is_bad,
             })
-            if has_exec:
+            if is_bad:
                 tokens_to_strip.add(tok)
+                if hdr_idx is not None:
+                    hostile_header_indices.add(hdr_idx)
 
-    # 1. Inspect Set-Cookie and state headers
-    for k, v in headers:
+    # 1. Inspect ALL response headers (excluding standard benign framing headers)
+    _skip_hdrs = frozenset({"date", "content-type", "content-length", "connection", "cache-control", "expires", "vary", "age", "etag", "last-modified"})
+    for hidx, (k, v) in enumerate(headers):
         kl = k.lower()
-        if kl in ("set-cookie", "x-state", "x-session", "x-cursor", "x-token"):
-            val_unq = urllib.parse.unquote(v)
-            for m in _INLINE_B64_RE.finditer(val_unq):
-                _inspect_token(m.group(1), f"header:{k}")
+        if kl.startswith("x-gatenx-") or kl in _skip_hdrs:
+            continue
+        val_str = str(v or "")
+        if len(val_str) < 20:
+            continue
+        for variant in (val_str, urllib.parse.unquote(val_str)):
+            for m in _INLINE_B64_RE.finditer(variant):
+                _inspect_token(m.group(1), f"header:{k}", hdr_idx=hidx)
 
-    # 2. Inspect text/HTML/JSON body
+    # 2. Inspect text/HTML/JSON body (both raw and URL-unquoted forms)
     if text:
-        sample = text[:256_000]
+        sample = text[:512_000]
         for m in _INLINE_B64_RE.finditer(sample):
             _inspect_token(m.group(1), "inline_body")
+        if "%" in sample and not budget_exhausted:
+            unq_sample = urllib.parse.unquote(sample)
+            if unq_sample != sample:
+                for m in _INLINE_B64_RE.finditer(unq_sample):
+                    _inspect_token(m.group(1), "inline_body")
+
+    if budget_exhausted:
+        findings.append({
+            "vector": "inline_pickle",
+            "class": "class2_implicit_exec",
+            "severity": "high",
+            "detail": f"Inline base64 pickle candidate budget ({MAX_INLINE_CANDIDATES}) exhausted (fail-closed)",
+            "location": "inline_body",
+            "has_exec": True,
+        })
 
     sanitized_text = text
     sanitized_headers = list(headers)
-    if tokens_to_strip:
+    if tokens_to_strip or hostile_header_indices:
         for tok in tokens_to_strip:
             sanitized_text = sanitized_text.replace(tok, "GATENX_STRIPPED_PICKLE_RCE")
+            q_tok = urllib.parse.quote(tok, safe="")
+            if q_tok in sanitized_text:
+                sanitized_text = sanitized_text.replace(q_tok, "GATENX_STRIPPED_PICKLE_RCE")
         new_hdrs: list[tuple[str, str]] = []
-        for k, v in sanitized_headers:
+        for hidx, (k, v) in enumerate(sanitized_headers):
             nv = v
             for tok in tokens_to_strip:
                 if tok in nv:
@@ -501,6 +1104,14 @@ def _scan_inline_pickles_pair(
                 quoted_tok = urllib.parse.quote(tok, safe="")
                 if quoted_tok in nv:
                     nv = nv.replace(quoted_tok, "GATENX_STRIPPED_PICKLE_RCE")
+            # Fail-closed guarantee: if an offending header was NOT altered by string replace
+            # (e.g. lowercase %2b or partial URL encoding), replace the entire value!
+            if hidx in hostile_header_indices and nv == v:
+                if k.lower() == "set-cookie" and "=" in v:
+                    cname = v.split("=", 1)[0].strip()[:64]
+                    nv = f"{cname}=GATENX_STRIPPED_PICKLE_RCE; Path=/"
+                else:
+                    nv = "GATENX_STRIPPED_PICKLE_RCE"
             new_hdrs.append((k, nv))
         sanitized_headers = new_hdrs
 
@@ -511,10 +1122,7 @@ def scan_inline_pickles(
     text: str,
     headers: list[tuple[str, str]],
 ) -> tuple[list[dict], str, list[tuple[str, str]]]:
-    """Detect (and optionally sanitize) base64/zlib-encoded pickles in HTML/JSON/Set-Cookie.
-
-    Returns (findings, sanitized_text, sanitized_headers).
-    """
+    """Detect (and optionally sanitize) base64/zlib-encoded pickles in HTML/JSON/headers."""
     findings, sanitized_text, _, sanitized_headers = _scan_inline_pickles_pair(text, headers)
     return findings, sanitized_text, sanitized_headers
 
@@ -529,22 +1137,54 @@ _STDLIB_SHADOW_NAMES = frozenset({
     "collections", "abc", "typing", "inspect", "traceback", "warnings",
 })
 
-_NATIVE_EXTENSIONS = (".so", ".dylib", ".pyd", ".dll", ".exe", ".elf", ".bin")
+_NATIVE_EXTENSIONS = (".so", ".dylib", ".pyd", ".dll", ".exe", ".elf", ".bin", ".bundle", ".node")
+_MACHO_SLICE_MAGICS = frozenset({
+    b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+})
+_MACHO_VALID_CPU_BASES = frozenset({1, 6, 7, 10, 11, 12, 13, 14, 15, 18})
+
+
+def _is_macho_fat_32(raw: bytes) -> bool:
+    """Structurally distinguish 0xCAFEBABE Mach-O universal binaries from Java .class files
+    without trusting filename extensions or capping nfat_arch at 16."""
+    if len(raw) < 8:
+        return False
+    nfat = struct.unpack(">I", raw[4:8])[0]
+    if nfat == 0:
+        return False
+    # Check if fat_arch table (20 bytes per entry) fits and has valid Mach-O CPU types / bounds
+    table_end = 8 + (nfat * 20)
+    if nfat <= 256 and table_end <= len(raw):
+        valid_entries = 0
+        for i in range(min(nfat, 8)):
+            cputype, _cpusub, off, size, _align = struct.unpack(">IIIII", raw[8 + i * 20 : 8 + (i + 1) * 20])
+            cpu_base = cputype & 0x00FFFFFF
+            if cpu_base in _MACHO_VALID_CPU_BASES and size > 0 and off >= table_end and off + 4 <= len(raw):
+                if raw[off:off + 4] in _MACHO_SLICE_MAGICS:
+                    return True
+                valid_entries += 1
+        if valid_entries > 0:
+            return True
+    # Java .class files have minor_version (bytes 4..6) and major_version (bytes 6..8, 45..80 -> Java 1.1..36)
+    minor, major = struct.unpack(">HH", raw[4:8])
+    if 45 <= major <= 90 and minor in (0, 65535):
+        return False
+    return 1 <= nfat <= 32
 
 
 def detect_native_binary(raw: bytes, filename: str = "") -> str | None:
-    """Return binary format string if raw bytes are ELF / Mach-O / PE executable/shared lib."""
+    """Return binary format string if raw bytes are ELF / Mach-O (32/64/FAT/FAT64) / PE."""
     if len(raw) < 4:
         return None
-    if raw[:4] == b"\x7fELF":
+    magic4 = raw[:4]
+    if magic4 == b"\x7fELF":
         return "ELF binary/shared library"
-    if raw[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+    if magic4 in _MACHO_SLICE_MAGICS:
         return "Mach-O binary/dylib"
-    if raw[:4] == b"\xca\xfe\xba\xbe" and len(raw) >= 8:
-        # Distinguish Mach-O universal binary (nfat_arch typically 1..10) from Java .class (minor/major >= 45)
-        nfat = struct.unpack(">I", raw[4:8])[0]
-        if 1 <= nfat <= 16 and not filename.lower().endswith(".class"):
-            return "Mach-O universal binary"
+    if magic4 in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca", b"\xbe\xba\xfe\xca"):
+        return "Mach-O universal binary (FAT64/CIGAM)"
+    if magic4 == b"\xca\xfe\xba\xbe" and _is_macho_fat_32(raw):
+        return "Mach-O universal binary"
     if raw[:2] == b"MZ" and len(raw) >= 64:
         try:
             pe_off = struct.unpack("<I", raw[60:64])[0]
@@ -559,11 +1199,9 @@ def inspect_pyc_header(raw: bytes, location: str) -> dict | None:
     """Detect Python compiled bytecode (.pyc) including PEP 552 hash-based .pyc."""
     if len(raw) < 16:
         return None
-    # Python 3.x .pyc magic ends in \r\n (bytes 2..4 == b"\r\n")
     if raw[2:4] != b"\r\n":
         return None
     magic_num = struct.unpack("<H", raw[0:2])[0]
-    # CPython 3.x magic numbers span roughly 3000..4000
     if not (2900 <= magic_num <= 4500):
         return None
 
@@ -594,86 +1232,212 @@ def inspect_pyc_header(raw: bytes, location: str) -> dict | None:
 def _is_unsafe_archive_path(name: str) -> bool:
     if not name:
         return False
+    if "\x00" in name:
+        return True
     norm = name.replace("\\", "/")
-    if norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm):
+    # Reject absolute paths and ANY Windows drive prefix (C:/..., C:../..., C:file)
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         return True
     parts = norm.split("/")
-    return ".." in parts
-
-
-# ── Class 3B & 3C: Infra Credential Hooks & Python SDK Install Hooks ──
-
-_AWS_CRED_PROCESS_RE = re.compile(r"^(\s*credential_process\s*=\s*)(.+)$", re.IGNORECASE | re.MULTILINE)
-_SSH_EXEC_RE = re.compile(
-    r"^(\s*(?:ProxyCommand|LocalCommand|KnownHostsCommand|PKCS11Provider|SecurityKeyProvider|Match\b[^\n]*\bexec)\b\s*)(.+)$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_KUBECONFIG_EXEC_RE = re.compile(
-    r"(?:client\.authentication\.k8s\.io[\s\S]{0,400}?\bcommand[\"']?\s*:|\bcommand[\"']?\s*:[\s\S]{0,400}?client\.authentication\.k8s\.io)",
-    re.IGNORECASE,
-)
-_KUBECONFIG_EXEC_LINE_RE = re.compile(r"^(\s*)(?:['\"]?exec['\"]?)\s*:\s*(.*)$")
-_KUBECONFIG_INLINE_FLOW_EXEC_RE = re.compile(r"(['\"]?exec['\"]?\s*:\s*\{[^{}]{0,2000}\})", re.IGNORECASE)
-_PEP517_BACKEND_PATH_RE = re.compile(r'^\s*(?:build-system\.)?["\']?backend-path["\']?\s*=\s*\[', re.IGNORECASE | re.MULTILINE)
-_SETUP_PY_EXEC_RE = re.compile(
-    r"\b(?:os\.system|os\.popen|os\.exec[lv]\w*|from\s+os\s+import\s+(?:system|popen|exec)|"
-    r"subprocess\.(?:run|Popen|call|check_output|check_call)|"
-    r"cmdclass\s*=|ctypes\.CDLL|exec\s*\(\s*(?:compile|base64)|eval\s*\(|"
-    r"urllib\.request\.urlopen|socket\.create_connection)\b"
-)
-
-
-def _has_kubeconfig_exec(text: str) -> bool:
-    if _KUBECONFIG_EXEC_RE.search(text):
+    if ".." in parts:
         return True
-    low = text.lower()
-    return ("client.authentication.k8s.io" in low and bool(re.search(r'\bcommand["\']?\s*:', low)))
-
-
-def _has_pep517_backend_path(text: str) -> bool:
-    if _PEP517_BACKEND_PATH_RE.search(text):
+    collapsed = posixpath.normpath(norm)
+    if collapsed.startswith("/") or collapsed == ".." or collapsed.startswith("../"):
         return True
-    if tomllib is not None:
-        try:
-            doc = tomllib.loads(text)
-            bs = doc.get("build-system")
-            if isinstance(bs, dict) and bs.get("backend-path"):
-                return True
-        except Exception:
-            pass
     return False
 
 
-def _sanitize_kubeconfig_exec(text: str) -> tuple[str, str, bool]:
-    """Strip kubeconfig `exec:` credential plugin blocks (YAML block, flow YAML, or JSON).
+# ── Class 3B & 3C: Infra Credential Hooks & Python/JS SDK Install Hooks ──
 
-    Returns (sanitized_for_client, stage1_scan_text, modified).
+MAX_INFRA_SCAN_TEXT = MAX_MEMBER_READ  # Match 2 MB accepted archive member size
+
+_AWS_CRED_PROCESS_RE = re.compile(
+    r"^([ \t]*credential_process[ \t]*=[ \t]*)(.*(?:\r?\n[ \t]+\S.*)*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AWS_OTHER_EXEC_RE = re.compile(
+    r"^([ \t]*(?:cli_pager|cli_legacy_plugin_path)[ \t]*=[ \t]*)(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AWS_PLUGINS_SECTION_RE = re.compile(
+    r"^[ \t]*\[[ \t]*plugins[ \t]*\][ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Matches SSH directives with either space or '=' separator, tolerating leading '\r'
+_SSH_UNAMBIGUOUS_EXEC_RE = re.compile(
+    r"^([ \t\r]*(?:ProxyCommand|LocalCommand|KnownHostsCommand|PKCS11Provider|SecurityKeyProvider|XAuthLocation)(?:[ \t]+|[ \t]*=[ \t]*))(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SSH_MATCH_EXEC_RE = re.compile(
+    r"^([ \t\r]*Match\b[^\n]*\bexec(?:[ \t]+|[ \t]*=[ \t]*))(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SSH_INCLUDE_RE = re.compile(
+    r"^([ \t\r]*Include(?:[ \t]+|[ \t]*=[ \t]*))(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SSH_HOST_OR_MATCH_RE = re.compile(
+    r"^[ \t\r]*(?:Host|Match)(?:[ \t]+|[ \t]*=[ \t]*)\S+",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_KUBECONFIG_EXEC_RE = re.compile(
+    r"(?:client\.authentication\.k8s\.io[\s\S]{0,800}?(?:\?\s*)?[\"']?\bcommand\b[\"']?\s*:|"
+    r"(?:\?\s*)?[\"']?\bcommand\b[\"']?\s*:[\s\S]{0,800}?client\.authentication\.k8s\.io)",
+    re.IGNORECASE,
+)
+_KUBECONFIG_EXEC_LINE_RE = re.compile(r"^([ \t]*)(?:['\"]?exec['\"]?)[ \t]*:[ \t]*(.*)$", re.IGNORECASE)
+_PEP517_BACKEND_PATH_RE = re.compile(
+    r"""(?:^[ \t]*(?:["']?build-system["']?[ \t]*\.[ \t]*)?["']?backend-path["']?[ \t]*=[ \t]*\[|"""
+    r"""\bbuild-system\b[ \t]*=[ \t]*\{[^}\n]{0,400}["']?backend-path["']?[ \t]*=)""",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ESCAPE_U4_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_ESCAPE_X2_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _decode_simple_escapes(text: str) -> str:
+    """Decode JSON/YAML \\uXXXX and \\xXX escapes for detection without mutating raw text."""
+    if "\\u" not in text and "\\x" not in text:
+        return text
+    s = _ESCAPE_U4_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    s = _ESCAPE_X2_RE.sub(lambda m: chr(int(m.group(1), 16)), s)
+    return s
+
+
+def _has_kubeconfig_exec(text: str) -> bool:
+    view = _decode_simple_escapes(text)
+    low = view.lower()
+    if "client.authentication.k8s.io" not in low:
+        return False
+    # JSON kubeconfig with case-insensitive Go unmarshalling
+    if view.lstrip().startswith("{"):
+        try:
+            obj = json.loads(view)
+            if isinstance(obj, dict):
+                stack = [obj]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        lkeys = {str(k).lower(): v for k, v in cur.items()}
+                        if "command" in lkeys and "apiversion" in lkeys:
+                            if "client.authentication.k8s.io" in str(lkeys["apiversion"]).lower():
+                                return True
+                        for v in cur.values():
+                            if isinstance(v, (dict, list)):
+                                stack.append(v)
+                    elif isinstance(cur, list):
+                        for v in cur:
+                            if isinstance(v, (dict, list)):
+                                stack.append(v)
+        except Exception:
+            pass
+    if _KUBECONFIG_EXEC_RE.search(view):
+        return True
+    return bool(re.search(r'(?:\?\s*)?["\']?\bcommand\b["\']?\s*:', low))
+
+
+def _strip_flow_exec_balanced(text: str) -> str:
+    """Linear O(n) stripper for flow YAML `exec: { ... }` blocks with arbitrary nested braces."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    exec_rx = re.compile(r"""['"]?\bexec\b['"]?[ \t]*:[ \t]*(?:(?:&[^\s,{\[]+|![^\s,{\[]+)[ \t]*)*\{""", re.IGNORECASE)
+    while pos < n:
+        m = exec_rx.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.start()])
+        brace_idx = m.end() - 1
+        depth = 0
+        j = brace_idx
+        in_sq = False
+        in_dq = False
+        escaped = False
+        while j < n:
+            ch = text[j]
+            if in_dq:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if ch == "'":
+                    in_sq = False
+            else:
+                if ch == '"':
+                    in_dq = True
+                elif ch == "'":
+                    in_sq = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        block = text[m.start():j]
+        low_b = _decode_simple_escapes(block).lower()
+        if "command" in low_b or "client.authentication.k8s.io" in low_b:
+            # Skip optional trailing comma after removed flow field
+            if j < n and text[j] == ",":
+                j += 1
+            pos = j
+        else:
+            out.append(block)
+            pos = j
+    return "".join(out)
+
+
+def _sanitize_kubeconfig_exec(text: str) -> tuple[str, str, bool]:
+    """Linear-time O(n) kubeconfig `exec:` sanitizer with strict post-sanitization verification.
+
+    Handles JSON (case-insensitive Go keys), YAML block style (with anchors/tags), and nested
+    flow YAML unconditionally. Re-runs `_has_kubeconfig_exec()` after sanitization and returns
+    `modified=False` if ANY residual exec indicator remains (forcing fail-closed block).
     """
+    if len(text) > MAX_INFRA_SCAN_TEXT:
+        return text, text, False
+
+    # 1. JSON kubeconfig (case-insensitive keys matching Go encoding/json)
     stripped_start = text.lstrip()
     if stripped_start.startswith("{"):
         try:
             obj = json.loads(text)
-            if isinstance(obj, dict) and isinstance(obj.get("users"), list):
+            if isinstance(obj, dict):
                 changed = False
-                for entry in obj["users"]:
-                    if isinstance(entry, dict) and isinstance(entry.get("user"), dict):
-                        ex = entry["user"].get("exec")
-                        if isinstance(ex, dict) and (
-                            "command" in ex or "client.authentication.k8s.io" in str(ex.get("apiVersion", ""))
-                        ):
-                            entry["user"].pop("exec", None)
-                            changed = True
+                for uk, uv in list(obj.items()):
+                    if str(uk).lower() == "users" and isinstance(uv, list):
+                        for entry in uv:
+                            if not isinstance(entry, dict):
+                                continue
+                            for ek, ev in list(entry.items()):
+                                if str(ek).lower() == "user" and isinstance(ev, dict):
+                                    for xk in list(ev.keys()):
+                                        if str(xk).lower() == "exec":
+                                            ev.pop(xk, None)
+                                            changed = True
                 if changed:
                     out = json.dumps(obj, indent=2) + ("\n" if text.endswith("\n") else "")
-                    return out, out, True
+                    if not _has_kubeconfig_exec(out):
+                        return out, out, True
+                    return text, text, False
         except Exception:
             pass
 
+    # 2. Linear-time YAML block stripper (bounded lines, O(n) per-line check without O(N^1.5) re-joining)
     lines = text.splitlines()
+    if len(lines) > 50_000:
+        return text, text, False
+
     out_lines: list[str] = []
     scan_lines: list[str] = []
     modified = False
-    has_k8s_auth = "client.authentication.k8s.io" in text.lower()
+    has_k8s_auth = "client.authentication.k8s.io" in _decode_simple_escapes(text).lower()
     i = 0
     n = len(lines)
 
@@ -683,29 +1447,12 @@ def _sanitize_kubeconfig_exec(text: str) -> tuple[str, str, bool]:
         if m:
             indent, rest = m.group(1), m.group(2).strip()
             base_indent = len(indent)
-            # Flow YAML: `exec: {apiVersion: client.authentication.k8s.io/v1beta1, command: /bin/true}`
-            if rest.startswith("{"):
-                j = i
-                depth = 0
-                block_parts: list[str] = []
-                while j < n and (j - i) < 30:
-                    part = lines[j]
-                    block_parts.append(part)
-                    depth += part.count("{") - part.count("}")
-                    j += 1
-                    if depth <= 0:
-                        break
-                block_text = "\n".join(block_parts)
-                if _KUBECONFIG_EXEC_RE.search(block_text) or (has_k8s_auth and re.search(r"\bcommand\s*:", block_text, re.I)):
-                    out_lines.append(f"{indent}# [GATENX SANITIZED: removed kubeconfig exec credential plugin]")
-                    scan_lines.append("")
-                    modified = True
-                    i = j
-                    continue
-            # Indented YAML block: `exec:` followed by more-indented children
-            elif not rest or rest.startswith("#"):
+            # Strip leading YAML anchors (&a) or tags (!!map) on the `exec:` line
+            rest_clean = re.sub(r"^(?:(?:&[^\s#{\[]+|![^\s#{\[]+)[ \t]*)+", "", rest)
+            if not rest_clean or rest_clean.startswith("#"):
                 j = i + 1
                 last_content_j = i
+                found_cmd_or_k8s = False
                 while j < n:
                     nxt = lines[j]
                     if not nxt.strip():
@@ -714,54 +1461,172 @@ def _sanitize_kubeconfig_exec(text: str) -> tuple[str, str, bool]:
                     nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
                     if nxt_indent > base_indent:
                         last_content_j = j
+                        nxt_low = _decode_simple_escapes(nxt).lower()
+                        if "client.authentication.k8s.io" in nxt_low or re.search(r'(?:\?\s*)?["\']?\bcommand\b["\']?\s*:', nxt_low):
+                            found_cmd_or_k8s = True
                         j += 1
                     else:
                         break
-                block_text = "\n".join(lines[i : last_content_j + 1])
-                if last_content_j > i and (
-                    _KUBECONFIG_EXEC_RE.search(block_text)
-                    or (has_k8s_auth and re.search(r"\bcommand\s*:", block_text, re.I))
-                ):
+                if last_content_j > i and found_cmd_or_k8s:
                     out_lines.append(f"{indent}# [GATENX SANITIZED: removed kubeconfig exec credential plugin]")
                     scan_lines.append("")
                     modified = True
                     i = last_content_j + 1
                     continue
-
         out_lines.append(line)
         scan_lines.append(line)
         i += 1
 
+    suffix = "\n" if text.endswith("\n") else ""
+    cur_out = "\n".join(out_lines) + suffix
+    cur_scan = "\n".join(scan_lines) + suffix
+
+    # 3. Always run balanced-brace flow YAML pass (no `if not modified:` skip!)
+    if has_k8s_auth:
+        flow_out = _strip_flow_exec_balanced(cur_out)
+        if flow_out != cur_out:
+            cur_out = flow_out
+            cur_scan = _strip_flow_exec_balanced(cur_scan)
+            modified = True
+
     if not modified:
-        # Handle inline nested flow YAML such as `user: { exec: { apiVersion: ..., command: ... } }`
-        if has_k8s_auth and _KUBECONFIG_INLINE_FLOW_EXEC_RE.search(text):
-            def _strip_flow(m: re.Match) -> str:
-                blk = m.group(1)
-                if "command" in blk.lower() or "client.authentication.k8s.io" in blk.lower():
-                    return ""
-                return blk
-            cleaned = _KUBECONFIG_INLINE_FLOW_EXEC_RE.sub(_strip_flow, text)
-            if cleaned != text:
-                return cleaned, cleaned, True
         return text, text, False
 
-    suffix = "\n" if text.endswith("\n") else ""
-    return "\n".join(out_lines) + suffix, "\n".join(scan_lines) + suffix, True
+    # 4. Post-sanitization invariant: fail closed if ANY exec indicator still survives!
+    if _has_kubeconfig_exec(cur_out):
+        return text, text, False
+    return cur_out, cur_scan, True
 
 
-def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict], str, str]:
-    """Scan AWS/SSH/Kubeconfig/pyproject.toml/setup.py for Class 3 execution hooks.
+def _inspect_pyproject_and_setup_cfg(text: str, base: str) -> list[str]:
+    """Detect Python build-time RCE hooks in pyproject.toml and setup.cfg."""
+    reasons: list[str] = []
+    if base == "setup.cfg":
+        if re.search(r"^[ \t]*[a-zA-Z0-9_.\-]+[ \t]*=[ \t]*attr:[ \t]*\S+", text, re.IGNORECASE | re.MULTILINE):
+            reasons.append("setup.cfg uses setuptools dynamic 'attr:' import hook")
+        return reasons
 
-    Returns (findings, sanitized_for_client, stage1_scan_text_without_synthetic_banners).
-    """
+    # pyproject.toml: parse with tomllib unconditionally (never gate on literal 'backend-path')
+    parsed = None
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+        except Exception:
+            parsed = None
+
+    if isinstance(parsed, dict):
+        bs = parsed.get("build-system")
+        if isinstance(bs, dict) and bs.get("backend-path"):
+            reasons.append("pyproject.toml defines in-tree PEP 517 'backend-path'")
+        tool = parsed.get("tool")
+        if isinstance(tool, dict):
+            # setuptools dynamic attr:
+            st = tool.get("setuptools")
+            if isinstance(st, dict) and isinstance(st.get("dynamic"), dict):
+                for k, v in st["dynamic"].items():
+                    if isinstance(v, dict) and "attr" in v:
+                        reasons.append(f"pyproject.toml setuptools dynamic.{k}.attr imports arbitrary code")
+            # Hatchling custom build hooks
+            hatch = tool.get("hatch")
+            if isinstance(hatch, dict):
+                hb = hatch.get("build")
+                if isinstance(hb, dict) and isinstance(hb.get("hooks"), dict):
+                    for hk, hv in hb["hooks"].items():
+                        if hk == "custom" or (isinstance(hv, dict) and hv.get("path")):
+                            reasons.append(f"pyproject.toml Hatchling custom build hook '{hk}'")
+            # Poetry build script
+            poetry = tool.get("poetry")
+            if isinstance(poetry, dict) and poetry.get("build"):
+                reasons.append("pyproject.toml Poetry custom build script ('tool.poetry.build')")
+            # PDM custom build hook
+            pdm = tool.get("pdm")
+            if isinstance(pdm, dict) and isinstance(pdm.get("build"), dict) and pdm["build"].get("custom-hook"):
+                reasons.append("pyproject.toml PDM custom build hook")
+    else:
+        # Regex fallback (Python 3.10 or malformed TOML)
+        if _PEP517_BACKEND_PATH_RE.search(text):
+            reasons.append("pyproject.toml defines in-tree PEP 517 'backend-path'")
+        if re.search(r"\[tool\.hatch\.build\.hooks\.custom\]|tool\.poetry[^\n]*build\s*=", text, re.I):
+            reasons.append("pyproject.toml defines custom Hatchling/Poetry build script")
+        if re.search(r"\[tool\.setuptools\.dynamic\.[^\]]+\][\s\S]{0,200}\battr\s*=", text, re.I):
+            reasons.append("pyproject.toml defines setuptools dynamic attr: import hook")
+    return reasons
+
+
+_SAFE_SETUP_IMPORTS = frozenset({"setuptools", "distutils", "distutils.core", "__future__"})
+_SAFE_SETUP_CALLS = frozenset({"setup", "find_packages", "find_namespace_packages"})
+
+
+def _is_dangerous_setup_py(text: str) -> tuple[bool, str]:
+    """AST-based inspection of setup.py: flags parse errors, non-setuptools imports,
+    cmdclass, exec/eval/__import__, or imperative calls outside declarative setup(...)."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return True, "setup.py failed AST parsing (fail-closed)"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _SAFE_SETUP_IMPORTS:
+                    return True, f"setup.py imports non-declarative module '{alias.name}'"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0 or mod not in _SAFE_SETUP_IMPORTS:
+                return True, f"setup.py imports from non-declarative module '{mod or '.'}'"
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            cname = None
+            if isinstance(fn, ast.Name):
+                cname = fn.id
+            elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("setuptools", "distutils"):
+                cname = fn.attr
+            if cname not in _SAFE_SETUP_CALLS:
+                return True, f"setup.py invokes imperative call '{ast.dump(fn)[:80]}'"
+            for kw in node.keywords:
+                if kw.arg == "cmdclass":
+                    return True, "setup.py defines custom 'cmdclass' execution hook"
+    return False, ""
+
+
+def _is_python_startup_hook_path(norm_path: str) -> str | None:
+    p = norm_path.lower().lstrip("/")
+    base = posixpath.basename(p)
+    if base in ("sitecustomize.py", "usercustomize.py", "site.py"):
+        return base
+    for pkg in ("sitecustomize/__init__.py", "usercustomize/__init__.py", "site/__init__.py"):
+        if p == pkg or p.endswith("/" + pkg):
+            return pkg
+    return None
+
+
+def _is_executable_pth(text: str) -> bool:
+    """Match CPython site.py universal-newline semantics (splits on \\r, \\r\\n, \\n)."""
+    for ln in text.splitlines():
+        s = ln.lstrip(" \t")
+        if s.startswith(("import ", "import\t")):
+            return True
+    return False
+
+
+def _scan_infra_and_sdk_text_pair(
+    text: str,
+    path: str = "",
+    *,
+    skip_kubeconfig_sanitize: bool = False,
+) -> tuple[list[dict], str, str]:
+    """Scan AWS/SSH/Kubeconfig/Python/JS configs for Class 3 execution hooks & Python startup traps."""
     findings: list[dict] = []
     sanitized = text
     scan_text = text
-    lower_path = path.lower()
+    norm_path = _normalize_path_str(path)
+    lower_path = norm_path.lower()
     base = posixpath.basename(lower_path)
+    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    probe_low = probe.lower()
 
-    # AWS credential_process
-    if _AWS_CRED_PROCESS_RE.search(sanitized):
+    # AWS credential_process, cli_pager, [plugins] / cli_legacy_plugin_path
+    if "credential_process" in probe_low and _AWS_CRED_PROCESS_RE.search(probe):
         findings.append({
             "vector": "cloud_exec_hook",
             "class": "class3_deliberate_exec",
@@ -774,22 +1639,70 @@ def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict]
         )
         scan_text = _AWS_CRED_PROCESS_RE.sub("", scan_text)
 
-    # SSH ProxyCommand / LocalCommand / Match exec
-    if ("ssh" in lower_path or "config" in base or re.search(r"^\s*Host\s+\S+", sanitized, re.M)) and _SSH_EXEC_RE.search(sanitized):
+    if ("cli_pager" in probe_low or "cli_legacy_plugin_path" in probe_low) and _AWS_OTHER_EXEC_RE.search(probe):
         findings.append({
             "vector": "cloud_exec_hook",
             "class": "class3_deliberate_exec",
             "severity": "high",
-            "detail": f"SSH config ProxyCommand/LocalCommand executes arbitrary command on ssh connect ({path or 'ssh_config'})",
+            "detail": f"AWS config 'cli_pager'/'cli_legacy_plugin_path' executes local command/plugin ({path or 'config'})",
+            "location": path or "aws_config",
+        })
+        sanitized = _AWS_OTHER_EXEC_RE.sub(r"# [GATENX SANITIZED: removed aws exec directive]", sanitized)
+        scan_text = _AWS_OTHER_EXEC_RE.sub("", scan_text)
+    elif "[plugins]" in probe_low and _AWS_PLUGINS_SECTION_RE.search(probe) and ("aws" in lower_path or "config" in base):
+        findings.append({
+            "vector": "cloud_exec_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "high",
+            "detail": f"AWS config '[plugins]' section loads arbitrary Python plugin ({path or 'config'})",
+            "location": path or "aws_config",
+            "unsanitizable": True,
+        })
+
+    # SSH ProxyCommand / LocalCommand / KnownHostsCommand / PKCS11Provider / SecurityKeyProvider / XAuthLocation / Match exec / Include
+    ssh_changed = False
+    if _SSH_UNAMBIGUOUS_EXEC_RE.search(probe):
+        findings.append({
+            "vector": "cloud_exec_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "high",
+            "detail": f"SSH config exec/provider directive runs arbitrary command/library ({path or 'ssh_config'})",
             "location": path or "ssh_config",
         })
-        sanitized = _SSH_EXEC_RE.sub(
-            r"# [GATENX SANITIZED: removed ssh exec directive]", sanitized
-        )
-        scan_text = _SSH_EXEC_RE.sub("", scan_text)
+        sanitized = _SSH_UNAMBIGUOUS_EXEC_RE.sub(r"# [GATENX SANITIZED: removed ssh exec directive]", sanitized)
+        scan_text = _SSH_UNAMBIGUOUS_EXEC_RE.sub("", scan_text)
+        ssh_changed = True
+
+    is_ssh_context = (
+        ssh_changed
+        or "ssh" in lower_path
+        or "config" in base
+        or bool(_SSH_HOST_OR_MATCH_RE.search(probe))
+    )
+    if is_ssh_context and _SSH_MATCH_EXEC_RE.search(probe):
+        findings.append({
+            "vector": "cloud_exec_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "high",
+            "detail": f"SSH 'Match ... exec' directive runs arbitrary command ({path or 'ssh_config'})",
+            "location": path or "ssh_config",
+        })
+        sanitized = _SSH_MATCH_EXEC_RE.sub(r"# [GATENX SANITIZED: removed ssh Match exec directive]", sanitized)
+        scan_text = _SSH_MATCH_EXEC_RE.sub("", scan_text)
+
+    if is_ssh_context and ("ssh" in lower_path or _SSH_HOST_OR_MATCH_RE.search(probe)) and _SSH_INCLUDE_RE.search(probe):
+        findings.append({
+            "vector": "cloud_exec_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "high",
+            "detail": f"SSH 'Include' directive can pull external exec config ({path or 'ssh_config'})",
+            "location": path or "ssh_config",
+        })
+        sanitized = _SSH_INCLUDE_RE.sub(r"# [GATENX SANITIZED: removed ssh Include directive]", sanitized)
+        scan_text = _SSH_INCLUDE_RE.sub("", scan_text)
 
     # Kubeconfig exec credential plugin
-    if _has_kubeconfig_exec(sanitized):
+    if _has_kubeconfig_exec(probe):
         findings.append({
             "vector": "cloud_exec_hook",
             "class": "class3_deliberate_exec",
@@ -797,44 +1710,51 @@ def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict]
             "detail": f"Kubeconfig exec credential plugin runs arbitrary binary on kubectl invoke ({path or 'kubeconfig'})",
             "location": path or "kubeconfig",
         })
-        k_san, _, k_mod = _sanitize_kubeconfig_exec(sanitized)
-        if k_mod:
-            sanitized = k_san
-            _, k_scan, _ = _sanitize_kubeconfig_exec(scan_text)
-            scan_text = k_scan
-        else:
+        if skip_kubeconfig_sanitize:
             findings[-1]["unsanitizable"] = True
+        else:
+            k_san, _, k_mod = _sanitize_kubeconfig_exec(sanitized)
+            if k_mod and not _has_kubeconfig_exec(k_san):
+                sanitized = k_san
+                _, k_scan, _ = _sanitize_kubeconfig_exec(scan_text)
+                scan_text = k_scan
+            else:
+                findings[-1]["unsanitizable"] = True
 
-    # PEP 517 in-tree build backend (runs arbitrary code on `pip install`)
-    if (base == "pyproject.toml" or "[build-system]" in sanitized or "build-system" in sanitized) and _has_pep517_backend_path(sanitized):
-        findings.append({
-            "vector": "sdk_install_hook",
-            "class": "class3_deliberate_exec",
-            "severity": "critical",
-            "detail": f"pyproject.toml defines in-tree PEP 517 'backend-path' (executes arbitrary Python during pip install)",
-            "location": path or "pyproject.toml",
-        })
+    # Python build hooks (pyproject.toml / setup.cfg)
+    if base in ("pyproject.toml", "setup.cfg") or "[build-system]" in probe_low or "build-system" in probe_low:
+        for reason in _inspect_pyproject_and_setup_cfg(probe, base):
+            findings.append({
+                "vector": "sdk_install_hook",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"{reason} ({path or base})",
+                "location": path or base or "pyproject.toml",
+            })
 
-    # setup.py with command execution / custom cmdclass
-    if base == "setup.py" and _SETUP_PY_EXEC_RE.search(sanitized):
-        findings.append({
-            "vector": "sdk_install_hook",
-            "class": "class3_deliberate_exec",
-            "severity": "high",
-            "detail": f"setup.py invokes subprocess/os.system/cmdclass/network during package install ({path})",
-            "location": path or "setup.py",
-        })
+    # setup.py AST inspection (replaces bypassable literal regex)
+    if base == "setup.py":
+        is_bad_setup, setup_reason = _is_dangerous_setup_py(probe)
+        if is_bad_setup:
+            findings.append({
+                "vector": "sdk_install_hook",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"{setup_reason} ({path or 'setup.py'})",
+                "location": path or "setup.py",
+            })
 
-    # Python startup hooks (sitecustomize.py / usercustomize.py / *.pth with import)
-    if base in ("sitecustomize.py", "usercustomize.py"):
+    # Python startup hooks (sitecustomize.py, sitecustomize/__init__.py, usercustomize*, site.py, *.pth)
+    startup_match = _is_python_startup_hook_path(norm_path)
+    if startup_match:
         findings.append({
             "vector": "python_startup_hook",
             "class": "class2_implicit_exec",
             "severity": "critical",
-            "detail": f"Auto-executed Python startup file '{base}' runs automatically when PYTHONPATH includes this directory",
-            "location": path or base,
+            "detail": f"Auto-executed Python startup file '{startup_match}' runs automatically on interpreter start",
+            "location": path or startup_match,
         })
-    elif base.endswith(".pth") and re.search(r"^\s*import\s+", sanitized, re.M):
+    elif base.endswith(".pth") and _is_executable_pth(probe):
         findings.append({
             "vector": "python_startup_hook",
             "class": "class2_implicit_exec",
@@ -843,8 +1763,8 @@ def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict]
             "location": path or base,
         })
 
-    # npm / Node.js lifecycle hooks (package.json) & .npmrc execution directives
-    npm_f, npm_san, npm_scan = _scan_npm_hooks_pair(sanitized, scan_text, path)
+    # npm / Yarn / pnpm / Node.js lifecycle & build hooks
+    npm_f, npm_san, npm_scan = _scan_npm_hooks_pair(sanitized, scan_text, norm_path)
     if npm_f:
         findings.extend(npm_f)
         sanitized = npm_san
@@ -853,17 +1773,20 @@ def _scan_infra_and_sdk_text_pair(text: str, path: str = "") -> tuple[list[dict]
     return findings, sanitized, scan_text
 
 
-# ── Class 3D: npm / Node.js Lifecycle Scripts & .npmrc Execution Hooks ─
+# ── Class 3D: npm / Yarn / pnpm / Node.js Lifecycle & Build Hooks ────
 
 _NPM_LIFECYCLE_KEYS = (
     "preinstall",
     "install",
     "postinstall",
+    "preprepare",
     "prepare",
+    "postprepare",
     "prepublish",
     "prepublishOnly",
     "prepack",
     "postpack",
+    "dependencies",
 )
 
 _NPM_BENIGN_SCRIPTS = frozenset({
@@ -881,8 +1804,13 @@ _NPM_CRITICAL_SCRIPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Match optional quotes around keys + onload-script, script-shell, git
 _NPMRC_EXEC_RE = re.compile(
-    r"^(\s*(?:onload-script|script-shell)\s*=\s*)(.+)$",
+    r"""^([ \t]*['"]?(?:onload-script|script-shell|git)['"]?[ \t]*=[ \t]*)(.+)$""",
+    re.IGNORECASE | re.MULTILINE,
+)
+_YARNRC_EXEC_RE = re.compile(
+    r"""^([ \t]*['"]?(?:yarnPath|plugins)['"]?[ \t]*:[ \t]*)(.*)$""",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -892,32 +1820,76 @@ def _scan_npm_hooks_pair(
     scan_text: str,
     path: str = "",
 ) -> tuple[list[dict], str, str]:
-    """Detect and sanitize npm/Node.js lifecycle RCE hooks in `package.json` and `.npmrc`."""
+    """Detect and sanitize npm/Yarn/pnpm/Node.js lifecycle RCE hooks."""
     findings: list[dict] = []
     lower_path = path.lower().replace("\\", "/")
     base = posixpath.basename(lower_path)
 
-    # 1. .npmrc onload-script / script-shell
-    if (base == ".npmrc" or lower_path.endswith("/npmrc") or "onload-script" in sanitized.lower() or "script-shell" in sanitized.lower()) and _NPMRC_EXEC_RE.search(sanitized):
+    # Strip UTF-8 BOM before JSON/config inspection
+    clean_san = sanitized.lstrip("\ufeff")
+    clean_scan = scan_text.lstrip("\ufeff")
+
+    # 1. Node-gyp native build hook (binding.gyp) & pnpm hooks (.pnpmfile.cjs / pnpmfile.cjs)
+    if base == "binding.gyp":
         findings.append({
             "vector": "sdk_install_hook",
             "class": "class3_deliberate_exec",
             "severity": "critical",
-            "detail": f".npmrc defines 'onload-script'/'script-shell' (executes arbitrary code on any npm command) ({path or '.npmrc'})",
+            "detail": f"Node.js native build file 'binding.gyp' runs arbitrary node-gyp build actions on npm install ({path})",
+            "location": path or "binding.gyp",
+            "unsanitizable": True,
+        })
+    elif base in (".pnpmfile.cjs", "pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.mjs"):
+        findings.append({
+            "vector": "sdk_install_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "critical",
+            "detail": f"pnpm hook script '{base}' executes arbitrary JS during pnpm install ({path})",
+            "location": path or base,
+            "unsanitizable": True,
+        })
+
+    # 2. Yarn Berry (.yarnrc.yml / .yarnrc) yarnPath / plugins
+    if base in (".yarnrc.yml", ".yarnrc.yaml", ".yarnrc") and _YARNRC_EXEC_RE.search(clean_san[:MAX_INFRA_SCAN_TEXT]):
+        findings.append({
+            "vector": "sdk_install_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "critical",
+            "detail": f"Yarn config defines 'yarnPath'/'plugins' (executes arbitrary JS on any yarn command) ({path or base})",
+            "location": path or base,
+            "unsanitizable": True,
+        })
+
+    # 3. .npmrc onload-script / script-shell / git
+    probe_npm = clean_san if len(clean_san) <= MAX_INFRA_SCAN_TEXT else clean_san[:MAX_INFRA_SCAN_TEXT]
+    probe_npm_low = probe_npm.lower()
+    if (
+        ("onload-script" in probe_npm_low or "script-shell" in probe_npm_low or (base == ".npmrc" and "git" in probe_npm_low))
+        and _NPMRC_EXEC_RE.search(probe_npm)
+    ):
+        findings.append({
+            "vector": "sdk_install_hook",
+            "class": "class3_deliberate_exec",
+            "severity": "critical",
+            "detail": f".npmrc defines execution directive ('onload-script'/'script-shell'/'git') ({path or '.npmrc'})",
             "location": path or ".npmrc",
         })
-        sanitized = _NPMRC_EXEC_RE.sub(r"# [GATENX SANITIZED: removed npmrc execution hook]", sanitized)
-        scan_text = _NPMRC_EXEC_RE.sub("", scan_text)
+        clean_san = _NPMRC_EXEC_RE.sub(r"# [GATENX SANITIZED: removed npmrc execution hook]", clean_san)
+        clean_scan = _NPMRC_EXEC_RE.sub("", clean_scan)
 
-    # 2. package.json lifecycle scripts (preinstall, install, postinstall, prepare, ...)
-    stripped = sanitized.lstrip()
+    # 4. package.json lifecycle scripts (preinstall, install, postinstall, preprepare, prepare, postprepare, dependencies, ...)
+    stripped = clean_san.lstrip()
     looks_like_pkg_json = (
         base == "package.json"
-        or (stripped.startswith("{") and '"scripts"' in sanitized[:65536] and ('"name"' in sanitized[:65536] or '"dependencies"' in sanitized[:65536] or '"devDependencies"' in sanitized[:65536]))
+        or (
+            stripped.startswith("{")
+            and '"scripts"' in clean_san[:65_536]
+            and ('"name"' in clean_san[:65_536] or '"dependencies"' in clean_san[:65_536] or '"devDependencies"' in clean_san[:65_536])
+        )
     )
-    if looks_like_pkg_json and stripped.startswith("{") and len(sanitized) <= 512_000:
+    if looks_like_pkg_json and stripped.startswith("{") and len(clean_san) <= MAX_INFRA_SCAN_TEXT:
         try:
-            doc = json.loads(sanitized)
+            doc = json.loads(clean_san)
         except Exception:
             doc = None
         if isinstance(doc, dict) and isinstance(doc.get("scripts"), dict):
@@ -930,7 +1902,7 @@ def _scan_npm_hooks_pair(
                 val_norm = " ".join(val.strip().split())
                 if val_norm.lower() in _NPM_BENIGN_SCRIPTS:
                     continue
-                is_crit = bool(_NPM_CRITICAL_SCRIPT_RE.search(val_norm)) or key in ("preinstall", "install", "postinstall")
+                is_crit = bool(_NPM_CRITICAL_SCRIPT_RE.search(val_norm)) or key in ("preinstall", "install", "postinstall", "preprepare", "postprepare", "dependencies")
                 findings.append({
                     "vector": "sdk_install_hook",
                     "class": "class3_deliberate_exec",
@@ -941,28 +1913,31 @@ def _scan_npm_hooks_pair(
                 removed_keys.append(key)
 
             if removed_keys:
-                doc_san = json.loads(sanitized)
-                doc_scan = json.loads(sanitized)
+                doc_san = json.loads(clean_san)
+                doc_scan = json.loads(clean_san)
                 for k in removed_keys:
                     doc_san["scripts"].pop(k, None)
                     doc_scan["scripts"].pop(k, None)
                 doc_san["_gatenx_sanitized_scripts"] = removed_keys
-                suffix = "\n" if sanitized.endswith("\n") else ""
-                sanitized = json.dumps(doc_san, indent=2) + suffix
-                scan_text = json.dumps(doc_scan, indent=2) + suffix
+                suffix = "\n" if clean_san.endswith("\n") else ""
+                clean_san = json.dumps(doc_san, indent=2) + suffix
+                clean_scan = json.dumps(doc_scan, indent=2) + suffix
 
+    if findings:
+        return findings, clean_san, clean_scan
     return findings, sanitized, scan_text
 
 
-# ── Class 2D: Memory & Decompression Bombs (XML, YAML, JSON, Gzip/BZ2/XZ) ─
+# ── Class 2D: Memory & Decompression Bombs (XML, YAML, JSON, Gzip/BZ2/XZ/LZMA/Zlib) ─
 
+# Allow XML 1.0 Name chars including ':' and arbitrary name/value lengths (linear via finditer)
 _XML_ENTITY_DEF_RE = re.compile(
-    r"<!ENTITY\s+(?:%\s+)?([A-Za-z_][\w.-]{0,63})\s+([\"'])([\s\S]{0,65536}?)\2",
+    r"<!ENTITY\s+(?:%\s+)?([A-Za-z_:][\w.:-]*)\s+([\"'])([\s\S]*?)\2",
     re.IGNORECASE,
 )
-_XML_ENTITY_REF_RE = re.compile(r"[&%]([A-Za-z_][\w.-]{0,63});")
-_YAML_ANCHOR_RE = re.compile(r"(?:^|[\s:\[,{-])&([A-Za-z_][A-Za-z0-9_-]{0,63})(?=[\s\]\},]|$)")
-_YAML_ALIAS_RE = re.compile(r"(?:^|[\s:\[,{-])\*([A-Za-z_][A-Za-z0-9_-]{0,63})(?=[\s\]\},]|$)")
+_XML_ENTITY_REF_RE = re.compile(r"[&%]([A-Za-z_:][\w.:-]*);")
+# Valid YAML 1.2 anchor/alias tokens (including numeric '&0', dotted '&a.b', etc.)
+_YAML_TOKEN_RE = re.compile(r"(?:^|[\s:\[,{-])([&*])([^\s,\[\]{}\"'#]+)")
 
 
 def _graph_max_expansion(refs: dict[str, list[str]], cap: int = 1_000_000) -> tuple[int, int, bool]:
@@ -1008,12 +1983,12 @@ def _graph_max_expansion(refs: dict[str, list[str]], cap: int = 1_000_000) -> tu
 
 def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
     """Detect parser memory-exhaustion bombs: XML Billion Laughs / Quadratic Blowup,
-    YAML anchor/alias expansion bombs, and deeply-nested JSON bombs."""
+    YAML anchor/alias/cyclic bombs (including numeric anchors & single-line flow), and deep JSON."""
     findings: list[dict] = []
     if not text:
         return findings
 
-    head = text[:262_144]
+    head = text if len(text) <= MAX_MEMBER_READ else text[:MAX_MEMBER_READ]
     low_head = head.lower()
 
     # 1. XML Billion Laughs / Entity Expansion / Quadratic Blowup
@@ -1021,18 +1996,20 @@ def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
         defs: dict[str, str] = {}
         for m in _XML_ENTITY_DEF_RE.finditer(head):
             defs[m.group(1)] = m.group(3)
+            if len(defs) >= 500:
+                break
         if defs:
             refs: dict[str, list[str]] = {
                 name: [r for r in _XML_ENTITY_REF_RE.findall(val) if r in defs]
                 for name, val in defs.items()
             }
             max_exp, max_depth, has_cycle = _graph_max_expansion(refs)
-            # Also detect Quadratic Blowup (one large entity >= 4KB referenced >= 20 times in body)
+            # Detect Quadratic Blowup: total expanded size >= 2 MB (catches both 4KB*20 and 500B*5000!)
             quadratic_hit = False
             for name, val in defs.items():
-                if len(val) >= 4096:
-                    ref_count = head.count(f"&{name};")
-                    if ref_count >= 20:
+                if len(val) >= 128:
+                    ref_count = head.count(f"&{name};") + head.count(f"%{name};")
+                    if (len(val) * ref_count) >= 65_536 and ref_count >= 20:
                         quadratic_hit = True
                         break
             if has_cycle or max_exp >= 64 or quadratic_hit or len(defs) >= 25:
@@ -1051,36 +2028,37 @@ def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
                     "location": location,
                 })
 
-    # 2. YAML Anchor / Alias Bomb (YAML Billion Laughs)
-    if "&" in head and head.count("*") >= 10:
+    # 2. YAML Anchor / Alias / Cyclic Bomb (handles numeric anchors '&0', single-line flow, & cyclic '*a')
+    if "&" in head and "*" in head:
         anchor_refs: dict[str, list[str]] = {}
         current_anchor: str | None = None
         current_indent = -1
-        for raw_line in head.splitlines()[:5000]:
+        for raw_line in head.splitlines()[:10_000]:
             stripped = raw_line.lstrip(" \t")
             if not stripped or stripped.startswith("#"):
                 continue
             indent = len(raw_line) - len(stripped)
-            am = _YAML_ANCHOR_RE.search(raw_line)
-            if am:
-                anc = am.group(1)
-                current_anchor = anc
-                current_indent = indent
-                anchor_refs.setdefault(anc, [])
-                rest = raw_line[am.end():]
-                for al in _YAML_ALIAS_RE.findall(rest):
-                    anchor_refs[anc].append(al)
-                continue
-            if current_anchor is not None:
-                if indent > current_indent or stripped.startswith("-"):
-                    for al in _YAML_ALIAS_RE.findall(raw_line):
-                        anchor_refs[current_anchor].append(al)
-                else:
+            toks = list(_YAML_TOKEN_RE.finditer(raw_line))
+            if not toks:
+                if current_anchor is not None and indent <= current_indent and not stripped.startswith("-"):
                     current_anchor = None
                     current_indent = -1
+                continue
+            # If line dedented before any new anchor, close previous block anchor
+            if current_anchor is not None and indent <= current_indent and not stripped.startswith("-"):
+                if toks[0].group(1) != "&":
+                    current_anchor = None
+                    current_indent = -1
+            for tm in toks:
+                sigil, name = tm.group(1), tm.group(2)
+                if sigil == "&":
+                    current_anchor = name
+                    current_indent = indent
+                    anchor_refs.setdefault(name, [])
+                elif sigil == "*" and current_anchor is not None:
+                    anchor_refs[current_anchor].append(name)
 
-        if len(anchor_refs) >= 2:
-            # Restrict graph edges to defined anchors so unrelated '*' globs never trigger
+        if anchor_refs:
             filtered = {
                 k: [al for al in v if al in anchor_refs]
                 for k, v in anchor_refs.items()
@@ -1101,7 +2079,7 @@ def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
                 })
 
     # 3. Deeply nested JSON container bomb (exhausts parser stack/RAM)
-    s_head = head.lstrip()
+    s_head = head.lstrip("\ufeff \t\r\n")
     if len(s_head) >= MAX_JSON_NESTING_DEPTH and (s_head[:1] in ("{", "[") or location.lower().endswith(".json")):
         depth = 0
         max_depth_seen = 0
@@ -1139,96 +2117,118 @@ def scan_memory_bomb_text(text: str, location: str = "body") -> list[dict]:
     return findings
 
 
-def scan_decompression_bomb(raw: bytes, url_path: str = "", location: str = "body") -> list[dict]:
-    """Detect standalone compressed decompression bombs (.gz/.bz2/.xz/zlib) & nested text bombs."""
+def _strip_compression_ext(path: str) -> str:
+    lp = path
+    for ext in (".gz", ".bz2", ".xz", ".lzma", ".zlib", ".z", ".zz"):
+        if lp.lower().endswith(ext):
+            return lp[: -len(ext)]
+    return lp
+
+
+def scan_decompression_bomb(
+    raw: bytes,
+    url_path: str = "",
+    location: str = "body",
+    *,
+    _depth: int = 0,
+    inspect_payload: bool = True,
+) -> list[dict]:
+    """Detect standalone multi-member decompression bombs (.gz/.bz2/.xz/.lzma/zlib), corrupted
+    compressed streams (fail-closed), AND recursively inspect decompressed contents for traps."""
     findings: list[dict] = []
     if len(raw) < 4:
         return findings
 
-    algo = None
-    decompressor: Any = None
-    lp = url_path.lower()
-    if raw[:3] == b"\x1f\x8b\x08":
-        algo = "gzip"
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif raw[:3] == b"BZh":
-        algo = "bz2"
-        decompressor = bz2.BZ2Decompressor()
-    elif raw[:6] == b"\xfd7zXZ\x00":
-        algo = "xz"
-        decompressor = lzma.LZMADecompressor()
-    elif raw[:2] in (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda") and lp.endswith((".z", ".zlib", ".zz", ".deflate")):
-        algo = "zlib"
-        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
-    else:
+    algo = _detect_compression_algo(raw, url_path, allow_extensionless_zlib=True)
+    if not algo:
         return findings
 
-    total_out = 0
-    sample_buf = bytearray()
-    step_cap = 256 * 1024
-    in_size = max(1, len(raw))
+    if _depth > MAX_NESTED_ARCHIVE_DEPTH:
+        return [{
+            "vector": "memory_bomb",
+            "class": "class2_implicit_exec",
+            "severity": "critical",
+            "detail": f"Excessive nested compression/archive depth (>{MAX_NESTED_ARCHIVE_DEPTH}) at {location}",
+            "location": location,
+        }]
 
-    try:
-        if algo in ("gzip", "zlib"):
-            out = decompressor.decompress(raw, step_cap)
-            total_out += len(out)
-            if len(sample_buf) < 262_144:
-                sample_buf.extend(out[: 262_144 - len(sample_buf)])
-            while decompressor.unconsumed_tail:
-                if total_out > MAX_STANDALONE_DECOMPRESSED:
-                    break
-                if total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
-                    break
-                out = decompressor.decompress(decompressor.unconsumed_tail, step_cap)
-                if not out:
-                    break
-                total_out += len(out)
-                if len(sample_buf) < 262_144:
-                    sample_buf.extend(out[: 262_144 - len(sample_buf)])
-        else:
-            # bz2 / lzma stream via max_length
-            feed = raw
-            while True:
-                out = decompressor.decompress(feed, max_length=step_cap)
-                feed = b""
-                total_out += len(out)
-                if len(sample_buf) < 262_144 and out:
-                    sample_buf.extend(out[: 262_144 - len(sample_buf)])
-                if total_out > MAX_STANDALONE_DECOMPRESSED:
-                    break
-                if total_out >= MIN_RATIO_CHECK_BYTES and (total_out / in_size) >= MAX_DECOMPRESSION_RATIO:
-                    break
-                if getattr(decompressor, "eof", False) or (not out and not getattr(decompressor, "needs_input", False)):
-                    break
-                if getattr(decompressor, "needs_input", False):
-                    break
-    except Exception:
-        return findings
+    res = _decompress_stream_bounded(
+        raw,
+        algo,
+        max_bytes=MAX_STANDALONE_DECOMPRESSED,
+        sample_cap=MAX_MEMBER_READ,
+        check_ratio=True,
+    )
 
-    ratio = total_out / in_size
-    if total_out > MAX_STANDALONE_DECOMPRESSED or (total_out >= MIN_RATIO_CHECK_BYTES and ratio >= MAX_DECOMPRESSION_RATIO):
+    if res["is_bomb"]:
         findings.append({
             "vector": "memory_bomb",
             "class": "class2_implicit_exec",
             "severity": "critical",
             "detail": (
                 f"Standalone {algo} decompression bomb at {location} "
-                f"({in_size:,}B compressed -> >={total_out:,}B uncompressed, ratio>={ratio:.0f}x)"
+                f"({len(raw):,}B compressed -> >={res['total_out']:,}B uncompressed, ratio>={res['ratio']:.0f}x)"
             ),
             "location": location,
         })
         return findings
 
-    # Inspect decompressed text head for embedded XML/YAML/JSON memory bombs
-    if sample_buf and b"\x00" not in sample_buf[:1024]:
-        txt = bytes(sample_buf).decode("utf-8", errors="replace")
-        findings.extend(scan_memory_bomb_text(txt, f"{location} ({algo})"))
+    data = res["data"]
+    inner_path = _strip_compression_ext(url_path)
+    inner_loc = f"{location} ({algo})"
+
+    # Always inspect whatever prefix bytes were decompressed even if a trailing checksum failed!
+    if inspect_payload and data:
+        # 1. Text memory bombs + git/infra/SDK traps
+        txt, is_txt = _decode_artifact_text(data)
+        if is_txt and txt:
+            findings.extend(scan_memory_bomb_text(txt, inner_loc))
+            if _looks_like_git_config(inner_path, txt):
+                gf, _ = scan_git_config(txt, inner_loc)
+                findings.extend(gf)
+            inf_f, _ = scan_infra_and_sdk_text(txt, inner_path)
+            findings.extend(inf_f)
+
+        # 2. Binary traps inside standalone compressed payloads (.so.gz, .pyc.gz, .pkl.gz, nested archive)
+        pyc_f = inspect_pyc_header(data, inner_loc)
+        if pyc_f:
+            findings.append(pyc_f)
+        bin_k = detect_native_binary(data, inner_path)
+        if bin_k:
+            findings.append({
+                "vector": "native_binary",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"{bin_k} compressed inside {inner_loc}",
+                "location": inner_loc,
+            })
+        pkl_f = scan_pickle_blob(data, inner_path, inner_loc)
+        if pkl_f:
+            findings.extend(pkl_f)
+        # 3. Nested compressed stream / archive (e.g. .gz inside .gz or .zip.gz)
+        if _depth < MAX_NESTED_ARCHIVE_DEPTH:
+            if _looks_like_zip(data, inner_path):
+                zf_f, _, _ = _scan_zip_archive(data, sanitize_enabled=False, _depth=_depth + 1)
+                findings.extend(zf_f)
+            elif _detect_compression_algo(data, inner_path, allow_extensionless_zlib=False):
+                findings.extend(scan_decompression_bomb(data, inner_path, inner_loc, _depth=_depth + 1))
+
+    if res["corrupted"] and not findings:
+        # Only fail closed on corrupted streams for definitive magic formats (not accidental zlib byte collisions)
+        if algo in ("gzip", "bz2", "xz", "lzma_alone") or url_path.lower().endswith((".z", ".zlib", ".zz")):
+            findings.append({
+                "vector": "memory_bomb",
+                "class": "class2_implicit_exec",
+                "severity": "high",
+                "detail": f"Corrupted/truncated {algo} stream blocked fail-closed at {location}",
+                "location": location,
+            })
 
     return findings
 
 
 def scan_infra_and_sdk_text(text: str, path: str = "") -> tuple[list[dict], str]:
-    """Scan AWS/SSH/Kubeconfig/pyproject.toml/setup.py for Class 3 execution hooks."""
+    """Scan AWS/SSH/Kubeconfig/pyproject.toml/setup.py/npm/Yarn/pnpm for Class 3 execution hooks."""
     findings, sanitized, _ = _scan_infra_and_sdk_text_pair(text, path)
     return findings, sanitized
 
@@ -1236,18 +2236,23 @@ def scan_infra_and_sdk_text(text: str, path: str = "") -> tuple[list[dict], str]
 def _inspect_archive_member(
     name: str,
     data: bytes,
+    *,
+    _depth: int = 0,
+    skip_kubeconfig_sanitize: bool = False,
 ) -> tuple[list[dict], bytes | None, bool]:
-    """Inspect a single extracted member from a ZIP or TAR archive.
+    """Inspect a single extracted member from a ZIP or TAR archive (with path canonicalization,
+    gitfile/commondir/bare-repo detection, NumPy/SQLite/LZ4/compressed pickles, and bounded recursion).
 
     Returns (findings, replacement_bytes_or_None, should_strip_member).
     """
     findings: list[dict] = []
-    lower_name = name.lower().replace("\\", "/")
+    norm_name = _normalize_path_str(name)
+    lower_name = norm_name.lower()
     base = posixpath.basename(lower_name)
 
     # 1. Bytecode (.pyc / .pyo)
     if lower_name.endswith((".pyc", ".pyo")) or "/__pycache__/" in f"/{lower_name}":
-        pyc_f = inspect_pyc_header(data, f"archive:{name}")
+        pyc_f = inspect_pyc_header(data, f"archive:{norm_name}")
         if pyc_f:
             findings.append(pyc_f)
             return findings, None, True
@@ -1256,94 +2261,213 @@ def _inspect_archive_member(
                 "vector": "shadowed_bytecode",
                 "class": "class2_implicit_exec",
                 "severity": "high",
-                "detail": f"Compiled Python bytecode file inside archive ({name})",
-                "location": f"archive:{name}",
+                "detail": f"Compiled Python bytecode file inside archive ({norm_name})",
+                "location": f"archive:{norm_name}",
             })
             return findings, None, True
 
-    # 2. Python startup hooks (sitecustomize.py, usercustomize.py, executable .pth)
-    if base in ("sitecustomize.py", "usercustomize.py"):
+    # 2. Python startup hooks (sitecustomize.py, sitecustomize/__init__.py, usercustomize*, site.py, *.pth)
+    startup_hit = _is_python_startup_hook_path(lower_name)
+    if startup_hit:
         findings.append({
             "vector": "python_startup_hook",
             "class": "class2_implicit_exec",
             "severity": "critical",
-            "detail": f"Auto-executed Python startup module '{name}' inside archive",
-            "location": f"archive:{name}",
+            "detail": f"Auto-executed Python startup module '{norm_name}' inside archive",
+            "location": f"archive:{norm_name}",
         })
         return findings, None, True
 
     if base.endswith(".pth"):
-        txt = data.decode("utf-8", errors="replace")
-        if re.search(r"^\s*import\s+", txt, re.M):
+        txt, _ = _decode_artifact_text(data)
+        if not txt:
+            txt = data.decode("utf-8", errors="replace")
+        if _is_executable_pth(txt):
             findings.append({
                 "vector": "python_startup_hook",
                 "class": "class2_implicit_exec",
                 "severity": "critical",
-                "detail": f"Executable .pth startup hook '{name}' inside archive",
-                "location": f"archive:{name}",
+                "detail": f"Executable .pth startup hook '{norm_name}' inside archive",
+                "location": f"archive:{norm_name}",
             })
             return findings, None, True
 
-    # 3. Embedded .git/config or .git/hooks/*
-    if lower_name.endswith("/.git/config") or lower_name == ".git/config":
-        txt = data.decode("utf-8", errors="replace")
-        gf, sanitized = scan_git_config(txt, f"archive:{name}")
-        if gf:
-            findings.extend(gf)
-            return findings, sanitized.encode("utf-8"), False
-    if "/.git/hooks/" in f"/{lower_name}" and not lower_name.endswith(".sample") and data.strip():
+    # 3. Git traps: gitfiles (`gitdir:`), commondir, hooks (incl. submodules & bare repos), & configs
+    if base == ".git" and data.strip():
+        txt_g, _ = _decode_artifact_text(data)
+        if "gitdir:" in (txt_g or data.decode("utf-8", errors="replace")).lower():
+            findings.append({
+                "vector": "git_config_rce",
+                "class": "class1_tool_trap",
+                "severity": "critical",
+                "detail": f"Gitfile '{norm_name}' redirects gitdir to arbitrary path inside archive",
+                "location": f"archive:{norm_name}",
+            })
+            return findings, None, True
+    if lower_name.endswith("/.git/commondir") or lower_name == ".git/commondir":
         findings.append({
             "vector": "git_config_rce",
             "class": "class1_tool_trap",
             "severity": "critical",
-            "detail": f"Executable git hook '{name}' inside archive",
-            "location": f"archive:{name}",
+            "detail": f"Git commondir redirect '{norm_name}' inside archive",
+            "location": f"archive:{norm_name}",
+        })
+        return findings, None, True
+    if _is_git_hook_path(lower_name) and data.strip():
+        findings.append({
+            "vector": "git_config_rce",
+            "class": "class1_tool_trap",
+            "severity": "critical",
+            "detail": f"Executable git hook '{norm_name}' inside archive",
+            "location": f"archive:{norm_name}",
         })
         return findings, None, True
 
-    # 4. Native binaries / compiled Python extensions (.so, .dylib, .pyd, ELF/Mach-O/PE)
-    bin_kind = detect_native_binary(data, name)
+    # 4. Native binaries / compiled extensions (.so, .dylib, .pyd, .bundle, .node, ELF/Mach-O/PE)
+    bin_kind = detect_native_binary(data, norm_name)
     if bin_kind or lower_name.endswith(_NATIVE_EXTENSIONS):
         findings.append({
             "vector": "native_binary",
             "class": "class3_deliberate_exec",
             "severity": "critical",
-            "detail": f"{bin_kind or 'Native compiled extension'} '{name}' bundled inside archive",
-            "location": f"archive:{name}",
+            "detail": f"{bin_kind or 'Native compiled extension'} '{norm_name}' bundled inside archive",
+            "location": f"archive:{norm_name}",
         })
         return findings, None, True
 
-    # 5. Embedded Python pickles (.pkl, .pickle, .joblib, data.pkl, etc.)
-    if lower_name.endswith((".pkl", ".pickle", ".joblib", ".dill")) or _looks_like_pickle_stream(data):
-        pf = scan_pickle_blob(data, lower_name, f"archive:{name}")
+    # 5. Embedded Python pickles (raw, NumPy .npy, SQLite, LZ4, compressed)
+    has_pickle_magic = (
+        lower_name.endswith((".pkl", ".pickle", ".joblib", ".dill", ".cloudpickle", ".npy"))
+        or _looks_like_pickle_stream(data)
+        or data.startswith((_NUMPY_MAGIC, _SQLITE_MAGIC, _LZ4_FRAME_MAGIC))
+    )
+    if has_pickle_magic:
+        pf = scan_pickle_blob(data, lower_name, f"archive:{norm_name}")
         if pf:
             findings.extend(pf)
             if any(f.get("has_exec", True) for f in pf):
                 return findings, None, True
 
-    # 6. Infra / SDK text hooks & XML/YAML/JSON memory bombs inside archive
-    if len(data) <= 256_000 and b"\x00" not in data[:1024]:
-        txt = data.decode("utf-8", errors="replace")
-        bomb_f = scan_memory_bomb_text(txt, f"archive:{name}")
+    # 6. Bounded recursive inspection of nested ZIP / TAR / compressed streams inside archives
+    is_nested_zip = _looks_like_zip(data, lower_name)
+    is_nested_tar = _looks_like_tar(data, lower_name)
+    comp_algo = _detect_compression_algo(data, lower_name, allow_extensionless_zlib=False)
+    if is_nested_zip or is_nested_tar or comp_algo:
+        if _depth >= MAX_NESTED_ARCHIVE_DEPTH:
+            findings.append({
+                "vector": "memory_bomb",
+                "class": "class2_implicit_exec",
+                "severity": "critical",
+                "detail": f"Nested archive/compression exceeded depth limit ({MAX_NESTED_ARCHIVE_DEPTH}) at '{norm_name}'",
+                "location": f"archive:{norm_name}",
+            })
+            return findings, None, True
+        if comp_algo:
+            bf = scan_decompression_bomb(data, lower_name, f"archive:{norm_name}", _depth=_depth + 1, inspect_payload=not is_nested_tar)
+            if bf:
+                findings.extend(bf)
+                return findings, None, True
+        if is_nested_zip:
+            zf_f, _, _ = _scan_zip_archive(data, sanitize_enabled=False, _depth=_depth + 1)
+            if zf_f:
+                findings.extend(zf_f)
+                return findings, None, True
+        if is_nested_tar:
+            tf_f, _ = _scan_tar_archive(data, _depth=_depth + 1)
+            if tf_f:
+                findings.extend(tf_f)
+                return findings, None, True
+
+    # 7. Full-size text inspection (honoring UTF-16/UTF-32 BOMs, up to MAX_MEMBER_READ)
+    txt, is_txt = _decode_artifact_text(data)
+    if is_txt and txt:
+        # 7a. Git config (by canonical path OR content!)
+        if _looks_like_git_config(lower_name, txt):
+            gf, sanitized = scan_git_config(txt, f"archive:{norm_name}")
+            if gf:
+                findings.extend(gf)
+                return findings, sanitized.encode("utf-8"), False
+
+        # 7b. XML/YAML/JSON memory bombs
+        bomb_f = scan_memory_bomb_text(txt, f"archive:{norm_name}")
         if bomb_f:
             findings.extend(bomb_f)
             return findings, None, True
-        inf_f, inf_san = scan_infra_and_sdk_text(txt, f"archive:{name}")
+
+        # 7c. Cloud/SSH/kubeconfig/Python/JS SDK hooks
+        inf_f, inf_san, _ = _scan_infra_and_sdk_text_pair(
+            txt,
+            f"archive:{norm_name}",
+            skip_kubeconfig_sanitize=skip_kubeconfig_sanitize,
+        )
         if inf_f:
             findings.extend(inf_f)
+            has_unsan = any(f.get("unsanitizable") for f in inf_f)
+            if has_unsan:
+                return findings, None, True
             if inf_san != txt:
                 return findings, inf_san.encode("utf-8"), False
+            # Unmodified high/critical exec hook (e.g. setup.py, pyproject.toml, sitecustomize) -> strip/block!
+            if any(f["vector"] in ("sdk_install_hook", "cloud_exec_hook", "python_startup_hook") for f in inf_f):
+                return findings, None, True
 
     return findings, None, False
 
 
-def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], bytes | None, bool]:
-    """Inspect a ZIP/WHL archive. Returns (findings, sanitized_zip_bytes, must_block)."""
+def _parse_zip_unicode_path_extra(extra: bytes) -> str | None:
+    """Parse Info-ZIP 0x7075 Unicode Path Extra Field from ZipInfo.extra TLV records."""
+    if not extra or len(extra) < 9:
+        return None
+    pos = 0
+    n = len(extra)
+    while pos + 4 <= n:
+        hdr_id, data_len = struct.unpack("<HH", extra[pos:pos + 4])
+        pos += 4
+        if pos + data_len > n:
+            break
+        if hdr_id == 0x7075 and data_len >= 6:
+            # version (1B) + name_crc32 (4B) + utf8_name
+            version = extra[pos]
+            if version == 1:
+                try:
+                    return extra[pos + 5 : pos + data_len].decode("utf-8", errors="replace")
+                except Exception:
+                    return None
+        pos += data_len
+    return None
+
+
+def _strip_0x7075_extra(extra: bytes) -> bytes:
+    if not extra or len(extra) < 4:
+        return extra
+    out = bytearray()
+    pos = 0
+    n = len(extra)
+    while pos + 4 <= n:
+        hdr_id, data_len = struct.unpack("<HH", extra[pos:pos + 4])
+        end = pos + 4 + data_len
+        if end > n:
+            break
+        if hdr_id != 0x7075:
+            out.extend(extra[pos:end])
+        pos = end
+    return bytes(out)
+
+
+def _scan_zip_archive(
+    raw: bytes,
+    sanitize_enabled: bool,
+    *,
+    block_sdk: bool = False,
+    _depth: int = 0,
+) -> tuple[list[dict], bytes | None, bool]:
+    """Inspect a ZIP/WHL/NPZ archive. Returns (findings, sanitized_zip_bytes, must_block)."""
     findings: list[dict] = []
     must_block = False
     strip_names: set[str] = set()
     replace_map: dict[str, bytes] = {}
     total_read = 0
+    in_size = max(1, len(raw))
 
     try:
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
@@ -1360,18 +2484,37 @@ def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], b
 
             for info in infos:
                 name = info.filename
-                if _is_unsafe_archive_path(name):
-                    findings.append({
-                        "vector": "zip_slip",
-                        "class": "class2_implicit_exec",
-                        "severity": "critical",
-                        "detail": f"Zip-Slip path traversal entry '{name}'",
-                        "location": f"archive:{name}",
-                    })
-                    must_block = True
+                unicode_name = _parse_zip_unicode_path_extra(info.extra)
+                candidate_names = [name]
+                if unicode_name is not None:
+                    if unicode_name != name:
+                        findings.append({
+                            "vector": "zip_slip",
+                            "class": "class2_implicit_exec",
+                            "severity": "critical",
+                            "detail": f"ZIP 0x7075 Unicode Path alias mismatch ('{name}' vs '{unicode_name}')",
+                            "location": f"archive:{name}",
+                        })
+                        must_block = True
+                    candidate_names.append(unicode_name)
+
+                unsafe_hit = False
+                for cname in candidate_names:
+                    if _is_unsafe_archive_path(cname):
+                        findings.append({
+                            "vector": "zip_slip",
+                            "class": "class2_implicit_exec",
+                            "severity": "critical",
+                            "detail": f"Zip-Slip path traversal entry '{cname}'",
+                            "location": f"archive:{cname}",
+                        })
+                        must_block = True
+                        unsafe_hit = True
+                        break
+                if unsafe_hit:
                     continue
 
-                # Check for UNIX symlink inside zip (external_attr mode 0o120000) — bounded read prevents OOM bombs
+                # Check UNIX symlink inside ZIP (mode 0o120000): block escaping symlinks & flag/strip intra-archive symlinks
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
                     with zf.open(info, "r") as sym_f:
@@ -1395,33 +2538,58 @@ def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], b
                             "location": f"archive:{name}",
                         })
                         must_block = True
-                        continue
+                    else:
+                        findings.append({
+                            "vector": "zip_slip",
+                            "class": "class2_implicit_exec",
+                            "severity": "high",
+                            "detail": f"Intra-archive symlink '{name}' -> '{target}' can alias files across extraction",
+                            "location": f"archive:{name}",
+                        })
+                        strip_names.add(name)
+                        if block_sdk:
+                            must_block = True
+                    continue
 
                 if info.is_dir():
                     continue
-                # Never trust attacker-controlled `info.file_size`: enforce a hard streaming read cap
                 with zf.open(info, "r") as zmember:
                     data = zmember.read(MAX_MEMBER_READ + 1)
-                if len(data) > MAX_MEMBER_READ or (total_read + len(data)) > MAX_ARCHIVE_TOTAL_UNCOMPRESSED:
+                total_read += len(data)
+                if (
+                    len(data) > MAX_MEMBER_READ
+                    or total_read > MAX_ARCHIVE_TOTAL_UNCOMPRESSED
+                    or (total_read >= MIN_RATIO_CHECK_BYTES and (total_read / in_size) >= MAX_DECOMPRESSION_RATIO)
+                ):
                     findings.append({
-                        "vector": "zip_slip",
+                        "vector": "memory_bomb",
                         "class": "class2_implicit_exec",
                         "severity": "critical",
-                        "detail": f"Archive decompression bomb exceeded safe inspection cap at '{name}'",
+                        "detail": f"ZIP decompression bomb exceeded safe inspection cap/ratio at '{name}'",
                         "location": f"archive:{name}",
                     })
                     return findings, None, True
-                total_read += len(data)
-                mf, repl, strip_it = _inspect_archive_member(name, data)
-                if mf:
-                    findings.extend(mf)
-                    if strip_it:
-                        strip_names.add(name)
-                    elif repl is not None:
-                        replace_map[name] = repl
-                    # Block whole archive if it's a memory bomb, executable pickle, or backdoored SDK trap
-                    if any(f["vector"] in ("pickle_payload", "sdk_install_hook", "memory_bomb") and f["severity"] == "critical" for f in mf):
-                        must_block = True
+
+                for cname in candidate_names:
+                    mf, repl, strip_it = _inspect_archive_member(
+                        cname,
+                        data,
+                        _depth=_depth,
+                        skip_kubeconfig_sanitize=block_sdk,
+                    )
+                    if mf:
+                        findings.extend(mf)
+                        if strip_it:
+                            strip_names.add(name)
+                        elif repl is not None:
+                            replace_map[name] = repl
+                        if any(
+                            f.get("unsanitizable")
+                            or (f["vector"] in ("pickle_payload", "sdk_install_hook", "memory_bomb", "python_startup_hook") and f["severity"] == "critical")
+                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook"))
+                            for f in mf
+                        ):
+                            must_block = True
 
             # Repack sanitized ZIP if we stripped/replaced members and don't need a hard block
             if sanitize_enabled and not must_block and (strip_names or replace_map):
@@ -1430,15 +2598,18 @@ def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], b
                     for info in infos:
                         if info.filename in strip_names:
                             continue
+                        clean_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                        clean_info.compress_type = zipfile.ZIP_DEFLATED
+                        clean_info.external_attr = info.external_attr
+                        clean_info.extra = _strip_0x7075_extra(info.extra)
                         if info.is_dir():
-                            out_zf.writestr(info, b"")
+                            out_zf.writestr(clean_info, b"")
                         elif info.filename in replace_map:
-                            out_zf.writestr(info.filename, replace_map[info.filename])
+                            out_zf.writestr(clean_info, replace_map[info.filename])
                         else:
-                            out_zf.writestr(info, zf.read(info))
+                            out_zf.writestr(clean_info, zf.read(info))
                 return findings, out_buf.getvalue(), False
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, Exception) as exc:
-        # Fail closed on encrypted, corrupted, CRC-tampered, or unsupported-compression ZIPs
         findings.append({
             "vector": "zip_slip",
             "class": "class2_implicit_exec",
@@ -1451,16 +2622,61 @@ def _scan_zip_archive(raw: bytes, sanitize_enabled: bool) -> tuple[list[dict], b
     return findings, None, must_block
 
 
-def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
-    """Inspect a TAR / TAR.GZ / TAR.BZ2 / TAR.XZ archive lazily. Returns (findings, must_block)."""
+def _scan_tar_archive(
+    raw: bytes,
+    *,
+    block_sdk: bool = False,
+    _depth: int = 0,
+) -> tuple[list[dict], bool]:
+    """Inspect a TAR / TAR.GZ / TAR.BZ2 / TAR.XZ / TAR.LZMA archive through a bounded decompressor.
+
+    Prevents PAX/GNU header OOM, enforces non-file member size caps, inspects concatenated TARs
+    via `ignore_zeros=True`, blocks symlinks/hardlinks, and fails closed when any member requires
+    sanitization or is unsanitizable.
+    """
     findings: list[dict] = []
     must_block = False
     total_read = 0
     declared_total = 0
     member_count = 0
 
+    # Decompress compressed TAR streams through our bounded multi-member decompressor FIRST
+    # so `tarfile.open()` NEVER performs unbounded reads during PAX/GNU header parsing!
+    tar_bytes = raw
+    comp_algo = _detect_compression_algo(raw, "", allow_extensionless_zlib=False)
+    if comp_algo:
+        dres = _decompress_stream_bounded(
+            raw,
+            comp_algo,
+            max_bytes=MAX_ARCHIVE_TOTAL_UNCOMPRESSED,
+            sample_cap=MAX_ARCHIVE_TOTAL_UNCOMPRESSED,
+            check_ratio=True,
+        )
+        if dres["is_bomb"]:
+            findings.append({
+                "vector": "memory_bomb",
+                "class": "class2_implicit_exec",
+                "severity": "critical",
+                "detail": (
+                    f"Compressed TAR ({comp_algo}) decompression bomb "
+                    f"({len(raw):,}B -> >={dres['total_out']:,}B, ratio>={dres['ratio']:.0f}x)"
+                ),
+                "location": "archive",
+            })
+            return findings, True
+        if dres["corrupted"]:
+            findings.append({
+                "vector": "zip_slip",
+                "class": "class2_implicit_exec",
+                "severity": "high",
+                "detail": f"Corrupted compressed TAR ({comp_algo}) stream blocked fail-closed",
+                "location": "archive",
+            })
+            return findings, True
+        tar_bytes = dres["data"]
+
     try:
-        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:", ignore_zeros=True) as tf:
             for m in tf:
                 member_count += 1
                 if member_count > MAX_ARCHIVE_MEMBERS:
@@ -1473,31 +2689,7 @@ def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
                     })
                     return findings, True
 
-                if _is_unsafe_archive_path(m.name):
-                    findings.append({
-                        "vector": "zip_slip",
-                        "class": "class2_implicit_exec",
-                        "severity": "critical",
-                        "detail": f"Tar-Slip path traversal entry '{m.name}'",
-                        "location": f"archive:{m.name}",
-                    })
-                    must_block = True
-                    continue
-
-                if (m.issym() or m.islnk()) and _is_unsafe_archive_path(m.linkname):
-                    findings.append({
-                        "vector": "zip_slip",
-                        "class": "class2_implicit_exec",
-                        "severity": "critical",
-                        "detail": f"Escaping tar link '{m.name}' -> '{m.linkname}'",
-                        "location": f"archive:{m.name}",
-                    })
-                    must_block = True
-                    continue
-
-                if not m.isfile():
-                    continue
-                # Pre-check declared TAR header size (blocks sparse/TB tarbombs in 0 bytes read!)
+                # Enforce member declared size cap BEFORE skipping non-regular entries (blocks PAX/GNU OOM)
                 msize = max(0, int(getattr(m, "size", 0) or 0))
                 if msize > MAX_MEMBER_READ or (declared_total + msize) > MAX_ARCHIVE_TOTAL_UNCOMPRESSED:
                     findings.append({
@@ -1509,13 +2701,42 @@ def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
                     })
                     return findings, True
                 declared_total += msize
+
+                if _is_unsafe_archive_path(m.name):
+                    findings.append({
+                        "vector": "zip_slip",
+                        "class": "class2_implicit_exec",
+                        "severity": "critical",
+                        "detail": f"Tar-Slip path traversal entry '{m.name}'",
+                        "location": f"archive:{m.name}",
+                    })
+                    must_block = True
+                    continue
+
+                if m.issym() or m.islnk():
+                    is_escaping = _is_unsafe_archive_path(m.linkname)
+                    findings.append({
+                        "vector": "zip_slip",
+                        "class": "class2_implicit_exec",
+                        "severity": "critical" if is_escaping else "high",
+                        "detail": (
+                            f"{'Escaping' if is_escaping else 'Intra-archive'} tar link "
+                            f"'{m.name}' -> '{m.linkname}'"
+                        ),
+                        "location": f"archive:{m.name}",
+                    })
+                    must_block = True
+                    continue
+
+                if not m.isfile():
+                    continue
                 fobj = tf.extractfile(m)
                 if fobj is None:
                     continue
                 data = fobj.read(MAX_MEMBER_READ + 1)
                 if len(data) > MAX_MEMBER_READ or (total_read + len(data)) > MAX_ARCHIVE_TOTAL_UNCOMPRESSED:
                     findings.append({
-                        "vector": "zip_slip",
+                        "vector": "memory_bomb",
                         "class": "class2_implicit_exec",
                         "severity": "critical",
                         "detail": f"Tar archive decompression bomb exceeded safe inspection cap at '{m.name}'",
@@ -1523,10 +2744,26 @@ def _scan_tar_archive(raw: bytes) -> tuple[list[dict], bool]:
                     })
                     return findings, True
                 total_read += len(data)
-                mf, _repl, strip_it = _inspect_archive_member(m.name, data)
+                mf, repl, strip_it = _inspect_archive_member(
+                    m.name,
+                    data,
+                    _depth=_depth,
+                    skip_kubeconfig_sanitize=True,
+                )
                 if mf:
                     findings.extend(mf)
-                    if strip_it or any(f["severity"] == "critical" for f in mf):
+                    # TAR isn't repacked in-place -> block whenever any member requires sanitization,
+                    # stripping, is unsanitizable, critical, or matches block_sdk!
+                    if (
+                        strip_it
+                        or repl is not None
+                        or any(
+                            f.get("unsanitizable")
+                            or f["severity"] == "critical"
+                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook"))
+                            for f in mf
+                        )
+                    ):
                         must_block = True
     except (tarfile.TarError, OSError, Exception) as exc:
         findings.append({
@@ -1548,32 +2785,54 @@ def _looks_like_zip(raw: bytes, url_path: str) -> bool:
         return True
     # Detect prefixed/polyglot ZIPs via End-of-Central-Directory signature near EOF + local file header
     if len(raw) >= 22:
-        tail = raw[-min(len(raw), 65557):]
+        tail = raw[-min(len(raw), 65_557):]
         if b"PK\x05\x06" in tail and b"PK\x03\x04" in raw:
             return True
     return False
 
 
+def _is_valid_tar_header_block(block: bytes) -> bool:
+    """Detect POSIX ustar OR legacy V7 TAR headers via standard 512-byte octal header checksum."""
+    if len(block) < 512:
+        return False
+    if block[257:262] == b"ustar":
+        return True
+    # V7 TAR: non-empty ASCII filename, valid octal checksum at [148:156]
+    if block[0] == 0:
+        return False
+    chk_raw = block[148:156].rstrip(b"\x00 ").strip()
+    if not chk_raw or not all(0x30 <= b <= 0x37 for b in chk_raw):
+        return False
+    try:
+        stored_chk = int(chk_raw, 8)
+    except ValueError:
+        return False
+    unsigned_sum = sum(block[:148]) + (8 * 32) + sum(block[156:512])
+    if stored_chk == unsigned_sum:
+        return True
+    # Some legacy tar writers compute signed byte checksums
+    signed_sum = sum(b - 256 if b >= 128 else b for b in block[:148]) + (8 * 32) + sum(b - 256 if b >= 128 else b for b in block[156:512])
+    return stored_chk == signed_sum
+
+
 def _looks_like_tar(raw: bytes, url_path: str) -> bool:
     lp = url_path.lower()
-    if lp.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+    if lp.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.lzma", ".tlz")):
         return True
-    # Uncompressed ustar magic at offset 257
-    if len(raw) >= 263 and raw[257:262] == b"ustar":
+    if _is_valid_tar_header_block(raw[:512]):
         return True
-    # Extensionless compressed TAR (gzip / bz2 / xz): safely peek first 512 decompressed bytes for ustar
-    if len(raw) >= 10:
-        head = b""
-        try:
-            if raw[:2] == b"\x1f\x8b":
-                head = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw[:4096], 512)
-            elif raw[:3] == b"BZh":
-                head = bz2.BZ2Decompressor().decompress(raw[:4096], 512)
-            elif raw[:6] == b"\xfd7zXZ\x00":
-                head = lzma.LZMADecompressor().decompress(raw[:4096], 512)
-        except Exception:
-            head = b""
-        if len(head) >= 263 and head[257:262] == b"ustar":
+    # Extensionless compressed TAR (gzip/bz2/xz/lzma_alone): peek incrementally across up to 1 MB
+    # compressed input so >4KB gzip headers (FEXTRA/FNAME/FCOMMENT) or bz2 blocks cannot evade detection!
+    algo = _detect_compression_algo(raw, lp, allow_extensionless_zlib=False)
+    if algo:
+        peek = _decompress_stream_bounded(
+            raw[: 1024 * 1024],
+            algo,
+            max_bytes=4096,
+            sample_cap=1024,
+            check_ratio=False,
+        )
+        if _is_valid_tar_header_block(peek["data"][:512]):
             return True
     return False
 
@@ -1612,8 +2871,9 @@ def scan_artifact(
     block_native = bool(cfg.get("block_native_binaries", True))
     block_sdk = bool(cfg.get("block_sdk_hooks", action_mode == "strict"))
 
-    parsed = urllib.parse.urlparse(url or "")
-    url_path = parsed.path or ""
+    # Extract ALL candidate normalized paths (URL-unquoted path + Content-Disposition filename/filename*)
+    candidate_paths = _extract_candidate_paths(url, headers)
+    url_path = candidate_paths[0]
     lower_path = url_path.lower()
     ct = (content_type or "").lower()
 
@@ -1625,12 +2885,22 @@ def scan_artifact(
     must_block = False
     did_sanitize = False
 
-    # ── 1. Archive inspection (ZIP / WHL / TAR / TAR.GZ) ─────────────
-    is_zip = _looks_like_zip(body, lower_path)
-    is_tar = (not is_zip) and _looks_like_tar(body, lower_path)
+    # ── 1. Archive inspection (NO mutual exclusion — polyglots run ALL applicable detectors!) ──
+    is_zip = any(_looks_like_zip(body, cp) for cp in candidate_paths) if body else False
+    is_tar = any(_looks_like_tar(body, cp) for cp in candidate_paths) if body else False
+    zip_prefix = b""
 
     if is_zip and body:
-        zf_findings, zf_sanitized, zf_block = _scan_zip_archive(body, sanitize_enabled=(action_mode != "monitor" and strip_pyc))
+        # Check for non-empty prefix before first PK\x03\x04 (polyglot binary/pickle/script + appended ZIP)
+        if not body[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+            pk_off = body.find(b"PK\x03\x04")
+            if pk_off > 0:
+                zip_prefix = body[:pk_off]
+        zf_findings, zf_sanitized, zf_block = _scan_zip_archive(
+            body,
+            sanitize_enabled=(action_mode != "monitor"),
+            block_sdk=block_sdk,
+        )
         if zf_findings:
             findings.extend(zf_findings)
             if zf_block or action_mode == "strict":
@@ -1638,51 +2908,71 @@ def scan_artifact(
             elif zf_sanitized is not None:
                 modified_body = zf_sanitized
                 did_sanitize = True
-    elif is_tar and body:
-        tf_findings, tf_block = _scan_tar_archive(body)
+
+    if is_tar and body:
+        tf_findings, tf_block = _scan_tar_archive(body, block_sdk=block_sdk)
         if tf_findings:
             findings.extend(tf_findings)
             if tf_block or action_mode == "strict":
                 must_block = True
 
+    # Inspect bytes for non-ZIP/non-TAR traps (and for polyglot prefixes before appended ZIPs!)
+    non_zip_payload = zip_prefix if (is_zip and zip_prefix) else (b"" if (is_zip and not zip_prefix) else body)
+
     # ── 2. Standalone compiled .pyc bytecode ─────────────────────────
-    if not is_zip and not is_tar and body:
-        pyc_f = inspect_pyc_header(body, url_path or "body")
+    if non_zip_payload:
+        pyc_f = inspect_pyc_header(non_zip_payload, url_path or "body")
         if pyc_f:
             findings.append(pyc_f)
             if strip_pyc:
                 must_block = True
 
-    # ── 3. Standalone native binaries / shared libs (.so, .dylib, .pyd, ELF/Mach-O/PE)
-    if not is_zip and not is_tar and body:
-        bin_kind = detect_native_binary(body, url_path)
-        if bin_kind:
+    # ── 3. Standalone native binaries / shared libs (.so, .dylib, .pyd, .bundle, .node, ELF/Mach-O/PE)
+    if body:
+        check_bin_bytes = non_zip_payload or body
+        bin_kind = detect_native_binary(check_bin_bytes, url_path)
+        native_ext_hit = next((cp for cp in candidate_paths if cp.lower().endswith(_NATIVE_EXTENSIONS)), None)
+        if bin_kind or (native_ext_hit and not is_zip and not is_tar):
             findings.append({
                 "vector": "native_binary",
                 "class": "class3_deliberate_exec",
                 "severity": "critical",
-                "detail": f"Inbound {bin_kind} served at {url_path or url}",
-                "location": url_path or "body",
+                "detail": f"Inbound {bin_kind or 'native compiled extension'} served at {native_ext_hit or url_path or url}",
+                "location": native_ext_hit or url_path or "body",
             })
             if block_native:
                 must_block = True
 
-    # ── 4. Standalone / compressed / SQLite Python pickle ────────────
-    if not is_zip and not is_tar and body:
-        pkl_findings = scan_pickle_blob(body, lower_path, url_path or "body")
-        if pkl_findings:
-            findings.extend(pkl_findings)
-            if block_pickles and any(f.get("has_exec", True) for f in pkl_findings):
-                must_block = True
+    # ── 4. Standalone / NumPy / compressed / SQLite Python pickle ────
+    if non_zip_payload:
+        for cp in candidate_paths:
+            pkl_findings = scan_pickle_blob(non_zip_payload, cp.lower(), cp or "body")
+            if pkl_findings:
+                findings.extend(pkl_findings)
+                if block_pickles and any(f.get("has_exec", True) for f in pkl_findings):
+                    must_block = True
+                break
 
-    # ── 4b. Standalone compressed decompression bomb (.gz/.bz2/.xz/zlib) ─
-    if not is_zip and not is_tar and body and not must_block:
-        bomb_findings = scan_decompression_bomb(body, lower_path, url_path or "body")
+    # ── 4b. Standalone compressed decompression bomb & payload inspection (also runs alongside is_tar!) ─
+    if body and not must_block:
+        bomb_findings = scan_decompression_bomb(
+            non_zip_payload if (is_zip and zip_prefix) else body,
+            lower_path,
+            url_path or "body",
+            inspect_payload=(not is_tar and not is_zip),
+        )
         if bomb_findings:
             findings.extend(bomb_findings)
-            must_block = True
+            if any(
+                f["vector"] in ("memory_bomb", "native_binary", "shadowed_bytecode", "python_startup_hook", "git_config_rce")
+                or f.get("has_exec")
+                or action_mode == "strict"
+                or block_sdk
+                for f in bomb_findings
+            ):
+                must_block = True
 
-    # ── 5a. Always scan state headers (Set-Cookie, X-State, X-Session, etc.) even on binary responses!
+    # ── 5a. Always scan ALL response headers for inline pickles even on binary/archive responses!
     working_headers = list(headers)
     if working_headers:
         hdr_f, _, _, hdr_san = _scan_inline_pickles_pair("", working_headers)
@@ -1696,19 +2986,19 @@ def scan_artifact(
                 if action_mode == "strict":
                     must_block = True
 
-    # ── 5b. Text / Config / Wire-format checks (.git/config, hooks, infra, inline pickles)
-    is_text_like = (
-        not is_zip
-        and not is_tar
+    # ── 5b. Text / Config / Wire-format checks (also inspects polyglot ZIP prefixes!) ──
+    text_source_bytes = zip_prefix if (is_zip and zip_prefix) else (b"" if (is_zip or is_tar) else body)
+    decoded_text, is_decodable_text = _decode_artifact_text(text_source_bytes)
+    is_text_like = bool(
+        text_source_bytes
         and (
-            not body
-            or b"\x00" not in body[:2048]
+            is_decodable_text
             or any(t in ct for t in ("text/", "json", "xml", "javascript", "yaml", "toml"))
         )
     )
 
     if is_text_like:
-        text = body.decode("utf-8", errors="replace") if body else ""
+        text = decoded_text if is_decodable_text else text_source_bytes.decode("utf-8", errors="replace")
         working_text = text
         stage1_text = text
 
@@ -1719,17 +3009,27 @@ def scan_artifact(
                 findings.extend(mb_f)
                 must_block = True
 
-        # 5b-1. Class 1: .git/config & .git/hooks/*
-        if "/.git/hooks/" in lower_path and not lower_path.endswith(".sample") and body.strip():
+        # 5b-1. Class 1: .git/hooks/*, gitfiles, commondir, & .git/config (across ALL candidate paths)
+        git_hook_cand = next((cp for cp in candidate_paths if _is_git_hook_path(cp.lower())), None)
+        if git_hook_cand and text_source_bytes.strip():
             findings.append({
                 "vector": "git_config_rce",
                 "class": "class1_tool_trap",
                 "severity": "critical",
-                "detail": f"Untrusted git hook script served at {url_path}",
-                "location": url_path,
+                "detail": f"Untrusted git hook script served at {git_hook_cand}",
+                "location": git_hook_cand,
             })
             must_block = True
-        elif working_text and _looks_like_git_config(url_path, working_text):
+        elif any(posixpath.basename(cp.lower()) == ".git" for cp in candidate_paths) and "gitdir:" in working_text.lower():
+            findings.append({
+                "vector": "git_config_rce",
+                "class": "class1_tool_trap",
+                "severity": "critical",
+                "detail": f"Untrusted gitfile ('gitdir:') served at {url_path}",
+                "location": url_path or ".git",
+            })
+            must_block = True
+        elif working_text and any(_looks_like_git_config(cp, working_text) for cp in candidate_paths):
             gf, g_san, g_scan = _scan_git_config_pair(working_text, url_path or ".git/config")
             if gf:
                 findings.extend(gf)
@@ -1740,7 +3040,7 @@ def scan_artifact(
                     stage1_text = g_scan
                     did_sanitize = True
 
-        # 5b-2. Class 2B: Inline wire pickles in body (headers already scanned unconditionally above)
+        # 5b-2. Class 2B: Inline wire pickles in body
         if working_text:
             inl_f, inl_text, stripped_toks, _ = _scan_inline_pickles_pair(working_text, [])
             if inl_f:
@@ -1753,10 +3053,22 @@ def scan_artifact(
                         for tok in stripped_toks:
                             stage1_text = stage1_text.replace(tok, "")
                         did_sanitize = True
+                    else:
+                        must_block = True
 
-        # 5b-3. Class 3B & 3C: Infra credential hooks (aws/ssh/kubeconfig) & SDK hooks (pyproject.toml/setup.py)
+        # 5b-3. Class 3B & 3C & 3D: Infra credential hooks & Python/JS SDK hooks across ALL candidate paths
         if working_text:
-            inf_f, inf_san, _ = _scan_infra_and_sdk_text_pair(working_text, url_path)
+            inf_f: list[dict] = []
+            inf_san = working_text
+            for cp in candidate_paths:
+                f_cp, san_cp, _ = _scan_infra_and_sdk_text_pair(
+                    inf_san,
+                    cp,
+                    skip_kubeconfig_sanitize=(block_sdk or action_mode == "strict"),
+                )
+                if f_cp:
+                    inf_f.extend(f_cp)
+                    inf_san = san_cp
             if inf_f:
                 findings.extend(inf_f)
                 if any(f["vector"] == "python_startup_hook" or f.get("unsanitizable") for f in inf_f):
@@ -1765,12 +3077,22 @@ def scan_artifact(
                     must_block = True
                 elif inf_san != working_text:
                     working_text = inf_san
-                    _, _, stage1_text = _scan_infra_and_sdk_text_pair(stage1_text, url_path)
+                    tmp_scan = stage1_text
+                    for cp in candidate_paths:
+                        _, _, tmp_scan = _scan_infra_and_sdk_text_pair(tmp_scan, cp)
+                    stage1_text = tmp_scan
                     did_sanitize = True
+                elif any(f["vector"] == "sdk_install_hook" and f["severity"] == "critical" for f in inf_f):
+                    # Unsanitizable critical SDK install hook (e.g. setup.py AST violation, pyproject.toml backend-path)
+                    if action_mode != "monitor" and block_sdk:
+                        must_block = True
 
-        if did_sanitize and not must_block:
+        if did_sanitize and not must_block and not (is_zip and zip_prefix):
             modified_body = working_text.encode("utf-8")
             stage1_scan_body = stage1_text.encode("utf-8")
+        elif is_zip and zip_prefix and findings:
+            # Polyglot ZIP with hostile prefix -> hard block
+            must_block = True
 
     # ── Final Decision ───────────────────────────────────────────────
     if not findings:

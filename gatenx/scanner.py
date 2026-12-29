@@ -11,12 +11,15 @@ Horizon-Labs/prompt-injection-guard-small neural classifier, and:
 On first run, generates a CA cert at ~/.content-scanner/ca.pem (operator installs it).
 """
 import base64
+import codecs
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -36,6 +39,8 @@ from gatenx.artifact_scanner import scan_artifact
 from gatenx.classifier import classify_chunk, get_shared_classifier
 from gatenx.config import (
     CA_DIR,
+    DASHBOARD_PORT,
+    INTEL_PORT,
     INTERNAL_CORRELATION_HEADERS,
     SCANNER_HOST,
     SCANNER_LOG,
@@ -43,14 +48,23 @@ from gatenx.config import (
     HardenedHTTPServer,
     append_jsonl,
     correlation_fields,
+    extract_html_comments,
+    is_allowed_loopback_origin,
+    is_loopback_host_header,
+    is_loopback_ip,
     is_non_public_ip,
     is_private_host,
+    is_sensitive_header_name,
     new_request_id,
     normalize_for_scan,
     parse_content_length,
     parse_proxy_auth_identity,
+    read_body_with_deadline,
+    redact_set_cookie_header,
+    redact_url_for_log,
     sanitize_id,
 )
+from gatenx.guardrails import RateLimiter, redact_text
 from gatenx.policy import load_policy
 
 HOME = CA_DIR
@@ -173,9 +187,184 @@ _BINARY_MAGIC_PREFIXES = (
 )
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$")
-_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 
 _cert_lock = threading.Lock()
+_host_cert_locks_guard = threading.Lock()
+_host_cert_locks: dict[str, threading.Lock] = {}
+MAX_LEAF_CERTS = max(32, int(os.environ.get("SCANNER_MAX_LEAF_CERTS", "512")))
+SCANNER_PROXY_KEY = os.environ.get("SCANNER_PROXY_KEY", os.environ.get("GATENX_API_KEY", "")).strip()
+REVERSE_ALLOW_REMOTE = os.environ.get("REVERSE_ALLOW_REMOTE", "0").lower() in ("1", "true", "yes")
+REVERSE_TRUSTED_IPS = os.environ.get("REVERSE_TRUSTED_IPS", "").strip()
+REVERSE_ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.environ.get("REVERSE_ALLOWED_HOSTS", "").split(",") if h.strip()
+}
+_PROXY_LOOP_TOKEN = "gatenx-scanner"
+_SCANNER_RATE_LIMITER = RateLimiter()
+
+
+def _get_host_cert_lock(safe_host: str) -> threading.Lock:
+    with _host_cert_locks_guard:
+        lk = _host_cert_locks.get(safe_host)
+        if lk is None:
+            if len(_host_cert_locks) > 2048:
+                _host_cert_locks.clear()
+            lk = threading.Lock()
+            _host_cert_locks[safe_host] = lk
+        return lk
+
+
+def _evict_old_leaf_certs() -> None:
+    """Enforce bounded LRU disk cache on CACHE_DIR so unique-host floods cannot fill disk."""
+    try:
+        pems = list(CACHE_DIR.glob("*.pem"))
+        if len(pems) <= MAX_LEAF_CERTS:
+            return
+        pems.sort(key=lambda p: p.stat().st_mtime)
+        to_remove = len(pems) - MAX_LEAF_CERTS
+        for pem in pems[:to_remove]:
+            key = pem.with_suffix(".key")
+            for f in (pem, key):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _get_scanner_proxy_key() -> str:
+    return (SCANNER_PROXY_KEY or "").strip()
+
+
+def _check_scanner_proxy_auth(headers, *, is_reverse: bool = False) -> bool:
+    """Constant-time verification of Proxy-Authorization / X-GateNx-API-Key when configured."""
+    expected = _get_scanner_proxy_key()
+    if not expected:
+        return True
+    candidates: list[str] = []
+    if headers.get("X-GateNx-API-Key"):
+        candidates.append(str(headers.get("X-GateNx-API-Key")).strip())
+    if is_reverse:
+        auth = (headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            candidates.append(auth[7:].strip())
+    else:
+        pauth = (headers.get("Proxy-Authorization") or "").strip()
+        if pauth.lower().startswith("bearer "):
+            candidates.append(pauth[7:].strip())
+        elif pauth.lower().startswith("basic "):
+            b64 = pauth[6:].strip()
+            if b64 and len(b64) <= 512:
+                try:
+                    dec = base64.b64decode(b64, validate=False).decode("utf-8", errors="replace")
+                    if ":" in dec:
+                        user, pwd = dec.split(":", 1)
+                        if pwd:
+                            candidates.append(pwd)
+                        if user:
+                            candidates.append(user)
+                    else:
+                        candidates.append(dec)
+                except Exception:
+                    pass
+    return any(hmac.compare_digest(c, expected) for c in candidates if c)
+
+
+def _is_gatenx_internal_target(host: str, port: int, *, active_scanner_port: int | None = None) -> bool:
+    """Unconditionally block GateNx's own loopback control-plane & proxy ports even when ALLOW_PRIVATE=1."""
+    if not host:
+        return False
+    protected_ports = {DASHBOARD_PORT, INTEL_PORT, PORT}
+    if active_scanner_port:
+        protected_ports.add(int(active_scanner_port))
+    if int(port) not in protected_ports:
+        return False
+    bare = host.strip().lower().strip("[]").rstrip(".")
+    if bare in ("localhost", "localhost.localdomain", "0.0.0.0", "::", "127.0.0.1", "::1") or bare.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(bare)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0].split("%")[0]
+            ip = ipaddress.ip_address(addr)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if ip.is_loopback or ip.is_unspecified:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_proxy_loop_header(headers) -> bool:
+    if headers.get("X-GateNx-Proxy-Loop"):
+        return True
+    for via in headers.get_all("Via") or []:
+        if _PROXY_LOOP_TOKEN in str(via).lower():
+            return True
+    return False
+
+
+def _is_allowed_reverse_client(client_ip: str) -> bool:
+    if REVERSE_ALLOW_REMOTE:
+        return True
+    if is_loopback_ip(client_ip):
+        return True
+    if not client_ip:
+        return False
+    raw = client_ip.strip()
+    if raw.startswith("::ffff:"):
+        raw = raw[7:]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    for tok in REVERSE_TRUSTED_IPS.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        try:
+            if ip in ipaddress.ip_network(t, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_allowed_reverse_host(host_header: str, *, bound_host: str) -> bool:
+    if REVERSE_ALLOW_REMOTE:
+        return True
+    if not host_header:
+        return False
+    if is_loopback_host_header(host_header):
+        return True
+    clean = _sanitize_host_header(host_header).lower()
+    if not clean:
+        return False
+    bare = clean[1:clean.find("]")] if clean.startswith("[") else clean.split(":", 1)[0]
+    # Private RFC 1918 IP literals are immune to DNS rebinding (no DNS lookup) and are
+    # legitimately used by LAN / Docker agents calling a Reverse Shield proxy.
+    try:
+        ip_obj = ipaddress.ip_address(bare)
+        if ip_obj.is_private and not ip_obj.is_link_local and not ip_obj.is_multicast:
+            return True
+    except ValueError:
+        pass
+    if REVERSE_ALLOWED_HOSTS and (clean in REVERSE_ALLOWED_HOSTS or bare in REVERSE_ALLOWED_HOSTS):
+        return True
+    # When explicitly bound to a non-loopback address, allow valid Host headers
+    if not is_loopback_ip(bound_host):
+        return True
+    return False
 
 
 def log(obj):
@@ -207,8 +396,8 @@ def _iter_scan_chunks(text: str, chunk_size: int = 4000, overlap: int = 500, max
     tail = text[-chunk_size:]
     yield tail
 
-    # Also explicitly scan HTML comments (common hiding spot for indirect injection)
-    comments = [c.strip() for c in _HTML_COMMENT_RE.findall(text) if len(c.strip()) > 10]
+    # Also explicitly scan HTML comments in linear O(n) time (common hiding spot for indirect injection)
+    comments = extract_html_comments(text, max_comments=128, max_total_chars=chunk_size * 2)
     if comments:
         yield "\n".join(comments)[:chunk_size]
 
@@ -247,8 +436,8 @@ def _prepare_web_scan_text(text: str, max_chars: int = MAX_SCAN_SIZE) -> str:
     """Bound text sent to Threat Intel without blindly truncating tails or buried HTML comments."""
     if len(text) <= max_chars:
         return text
-    comments = [c.strip() for c in _HTML_COMMENT_RE.findall(text) if len(c.strip()) > 10]
-    comment_block = ("\n<!-- EXTRACTED COMMENTS -->\n" + "\n".join(comments)[:8000]) if comments else ""
+    comments = extract_html_comments(text, max_comments=256, max_total_chars=16_384)
+    comment_block = ("\n<!-- EXTRACTED COMMENTS -->\n" + "\n".join(comments)[:16_384]) if comments else ""
     budget = max(8000, max_chars - len(comment_block) - 32)
     head_len = int(budget * 0.45)
     mid_len = int(budget * 0.15)
@@ -270,21 +459,33 @@ def evaluate_web_content(
     request_id: str = "",
     agent_id: str = "",
     session_id: str = "",
+    source: str = "web_page",
+    truncated: bool | None = None,
 ) -> dict:
     """Evaluate web response text using the full 3-stage pipeline (neural + signatures + d3)
     when enabled by policy, with automatic fallback to local `scan_text`."""
     use_intel = bool(POLICY.get("scanner", {}).get("use_intel", True))
     corr = correlation_fields(request_id, agent_id, session_id)
+    was_truncated = bool(truncated) or (len(text) > MAX_SCAN_SIZE)
     scan_text_payload = _prepare_web_scan_text(text, max_chars=MAX_SCAN_SIZE)
     if use_intel:
         # Option 1: remote Threat Intel API (e.g. separate container)
         if INTEL_URL:
             try:
-                payload = json.dumps({"content": scan_text_payload, "source": "web_page", **corr}).encode("utf-8")
+                payload = json.dumps({
+                    "content": scan_text_payload,
+                    "source": source,
+                    "truncated": was_truncated,
+                    **corr,
+                }).encode("utf-8")
+                hdrs = {"Content-Type": "application/json"}
+                api_key = _get_scanner_proxy_key()
+                if api_key:
+                    hdrs["X-GateNx-API-Key"] = api_key
                 req = urllib.request.Request(
                     f"{INTEL_URL}/v1/assess",
                     data=payload,
-                    headers={"Content-Type": "application/json"},
+                    headers=hdrs,
                 )
                 with urllib.request.urlopen(req, timeout=35) as r:
                     res = json.loads(r.read(MAX_BODY_READ).decode("utf-8", errors="replace"))
@@ -297,23 +498,33 @@ def evaluate_web_content(
             try:
                 from gatenx.intel import assess as intel_assess
 
-                res = intel_assess(
-                    scan_text_payload,
-                    source="web_page",
-                    request_id=request_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                )
+                try:
+                    res = intel_assess(
+                        scan_text_payload,
+                        source=source,
+                        request_id=request_id,
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        truncated=was_truncated,
+                    )
+                except TypeError:
+                    res = intel_assess(
+                        scan_text_payload,
+                        source=source,
+                        request_id=request_id,
+                        agent_id=agent_id,
+                        session_id=session_id,
+                    )
                 if isinstance(res, dict) and "action" in res:
                     return res
             except Exception as e:
                 log({"type": "intel_fallback", "error": str(e)[:100], **corr})
 
     # Fallback: neural-only scan
-    score = scan_text(text)
+    score = scan_text(scan_text_payload)
     if score >= THRESHOLD_STRIP:
         action = "strip"
-    elif score >= THRESHOLD_LOG:
+    elif score >= THRESHOLD_LOG or was_truncated:
         action = "flag"
     else:
         action = "pass"
@@ -321,7 +532,8 @@ def evaluate_web_content(
         "action": action,
         "neural_injection_score": round(score, 3) if score >= 0 else None,
         "threat_types": [],
-        "source": "web_page",
+        "source": source,
+        "scan_truncated": was_truncated,
         **corr,
     }
 
@@ -503,7 +715,7 @@ def sanitize_hostname(hostname: str) -> str:
 
 def get_leaf_cert(hostname: str) -> tuple[str, str]:
     """Generates or retrieves a leaf cert for the given hostname, signed by our CA.
-    Validates hostname strictly to prevent OpenSSL Subject/SAN injection and path traversal."""
+    Uses per-hostname locking, explicit random serials, and bounded LRU disk eviction."""
     if not is_valid_hostname(hostname):
         raise ValueError("Invalid hostname for certificate generation")
 
@@ -511,6 +723,10 @@ def get_leaf_cert(hostname: str) -> tuple[str, str]:
     cert_file = CACHE_DIR / f"{safe_host}.pem"
     key_file = CACHE_DIR / f"{safe_host}.key"
     if cert_file.exists() and key_file.exists():
+        try:
+            os.utime(cert_file, None)
+        except OSError:
+            pass
         return str(cert_file), str(key_file)
 
     bare_host = hostname.strip("[]")
@@ -530,10 +746,13 @@ def get_leaf_cert(hostname: str) -> tuple[str, str]:
         f"subjectAltName={san_entry}\n"
     )
 
-    with _cert_lock:
+    host_lock = _get_host_cert_lock(safe_host)
+    with host_lock:
         if cert_file.exists() and key_file.exists():
             return str(cert_file), str(key_file)
 
+        # Positive 128-bit random RFC 5280 serial (MSB cleared -> strictly positive)
+        serial_hex = "0x" + f"{(secrets.randbits(127) | 1):032x}"
         with tempfile.TemporaryDirectory(dir=str(HOME)) as tmpdir:
             tmp_csr = Path(tmpdir) / "leaf.csr"
             tmp_key = Path(tmpdir) / "leaf.key"
@@ -552,7 +771,7 @@ def get_leaf_cert(hostname: str) -> tuple[str, str]:
                 "-in", str(tmp_csr),
                 "-CA", str(CA_CERT),
                 "-CAkey", str(CA_KEY),
-                "-CAcreateserial",
+                "-set_serial", serial_hex,
                 "-out", str(tmp_cert),
                 "-days", "365",
                 "-extfile", "/dev/stdin",
@@ -562,6 +781,8 @@ def get_leaf_cert(hostname: str) -> tuple[str, str]:
             os.replace(tmp_key, key_file)
             os.replace(tmp_cert, cert_file)
 
+    with _cert_lock:
+        _evict_old_leaf_certs()
     return str(cert_file), str(key_file)
 
 
@@ -700,18 +921,85 @@ def _read_response_bounded(
     return bytes(buf)
 
 
+_SHORT_ASCII_MAGICS = (b"GIF87a", b"GIF89a", b"ID3", b"OggS", b"fLaC", b"wOFF", b"wOF2", b"OTTO")
+_CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([a-zA-Z0-9._\-+]+)['\"]?", re.IGNORECASE)
+
+
+def _extract_declared_charset(content_type: str) -> str | None:
+    m = _CHARSET_RE.search(content_type or "")
+    return m.group(1).strip().lower() if m else None
+
+
+def _decode_response_text(raw_bytes: bytes, content_type: str) -> tuple[str, bool]:
+    """Decode response bytes honoring UTF-16/UTF-32 BOMs and declared Content-Type charset.
+
+    Returns `(decoded_text, unknown_charset)`. Never silently drops UTF-16/Latin-1/Shift-JIS
+    or NUL-prefixed payloads via hardcoded UTF-8 decoding.
+    """
+    if not raw_bytes:
+        return "", False
+
+    # 1. Inspect Unicode BOMs first
+    if raw_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw_bytes.decode("utf-32", errors="replace"), False
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace"), False
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes.decode("utf-8-sig", errors="replace"), False
+
+    # 2. Check declared charset in Content-Type
+    declared = _extract_declared_charset(content_type)
+    if declared and declared not in ("utf-8", "utf8", "us-ascii", "ascii"):
+        try:
+            codecs.lookup(declared)
+            text = raw_bytes.decode(declared, errors="replace")
+            return text, False
+        except LookupError:
+            # Unrecognized/exotic charset -> signal so strict mode can fail closed
+            fallback = raw_bytes.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            return fallback, True
+
+    # 3. Detect BOM-less UTF-16 (alternating NUL bytes in first 256 bytes)
+    head = raw_bytes[:256]
+    if len(head) >= 16 and (b"\x00" in head):
+        even_nuls = sum(1 for i in range(0, len(head), 2) if head[i] == 0)
+        odd_nuls = sum(1 for i in range(1, len(head), 2) if head[i] == 0)
+        half = len(head) // 2
+        if odd_nuls >= half * 0.7 and even_nuls <= half * 0.1:
+            return raw_bytes.decode("utf-16-le", errors="replace"), False
+        if even_nuls >= half * 0.7 and odd_nuls <= half * 0.1:
+            return raw_bytes.decode("utf-16-be", errors="replace"), False
+
+    # 4. Default UTF-8 + NUL-stripped view if stray NULs were injected into text
+    if b"\x00" in raw_bytes[:4096]:
+        return raw_bytes.replace(b"\x00", b"").decode("utf-8", errors="replace"), False
+    return raw_bytes.decode("utf-8", errors="replace"), False
+
+
 def _has_binary_magic(body: bytes) -> bool:
     """Return True if `body` begins with a recognized binary media/archive/font/executable signature."""
     if not body:
         return False
     for magic in _BINARY_MAGIC_PREFIXES:
         if body.startswith(magic):
+            # Do NOT trust short printable ASCII prefixes (e.g. GIF89a, ID3, OggS) if the
+            # remainder of the payload is overwhelmingly plain printable text (polyglot bypass).
+            if magic in _SHORT_ASCII_MAGICS and len(body) > len(magic) + 12:
+                rest = body[len(magic):4096]
+                if b"\x00" not in rest:
+                    try:
+                        txt = rest.decode("utf-8", errors="strict")
+                        pr = sum(1 for ch in txt if ch.isprintable() or ch in "\r\n\t")
+                        if txt.strip() and (pr / max(1, len(txt))) >= 0.85:
+                            return False
+                    except UnicodeDecodeError:
+                        pass
             return True
     # RIFF containers (WebP, WAV, AVI)
     if len(body) >= 12 and body[:4] == b"RIFF" and body[8:12] in (b"WEBP", b"WAVE", b"AVI "):
         return True
-    # ISO Base Media (MP4, MOV, AVIF, HEIC)
-    if len(body) >= 12 and body[4:8] == b"ftyp":
+    # ISO Base Media (MP4, MOV, AVIF, HEIC) — require non-ASCII box size header (bytes 0..3)
+    if len(body) >= 12 and body[4:8] == b"ftyp" and body[0] == 0:
         return True
     # PE/COFF executable
     if len(body) >= 64 and body[:2] == b"MZ":
@@ -725,28 +1013,40 @@ def _has_binary_magic(body: bytes) -> bool:
 
 
 def _looks_like_text_payload(body: bytes) -> bool:
-    """Sniff bytes to catch prompt-injection text disguised under non-text Content-Types
-    (e.g. `application/octet-stream` or spoofed `image/png` with plain UTF-8 text)."""
+    """Sniff bytes to catch prompt-injection text disguised under non-text Content-Types,
+    including UTF-16 BOM text, short ASCII magic prefix polyglots, or stray NUL/invalid-byte prefixes."""
     if not body or _has_binary_magic(body):
         return False
+    # UTF-16 / UTF-32 BOM text payloads
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
     sample = body[:4096]
-    if b"\x00" in sample:
-        return False
-    # Trim up to 3 trailing bytes in case the 4KB slice split a multibyte UTF-8 sequence
-    decoded = None
-    for trim in range(4):
-        chunk = sample[: len(sample) - trim] if trim else sample
-        if not chunk:
-            return False
-        try:
-            decoded = chunk.decode("utf-8", errors="strict")
-            break
-        except UnicodeDecodeError:
-            continue
-    if not decoded or not decoded.strip():
-        return False
-    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t")
-    return (printable / len(decoded)) >= 0.85
+    # Fast path: pure NUL-free UTF-8
+    if b"\x00" not in sample:
+        for trim in range(4):
+            chunk = sample[: len(sample) - trim] if trim else sample
+            if not chunk:
+                break
+            try:
+                decoded = chunk.decode("utf-8", errors="strict")
+                if decoded.strip():
+                    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t")
+                    if (printable / len(decoded)) >= 0.85:
+                        return True
+                break
+            except UnicodeDecodeError:
+                continue
+
+    # Resilient fallback: a single leading NUL or invalid UTF-8 byte prepended to plain text
+    # must NOT blind Stage 1 scanning (still rejects genuine random binary blobs).
+    cleaned = sample.replace(b"\x00", b"")
+    if len(cleaned) >= 16:
+        decoded_fb = cleaned.decode("utf-8", errors="ignore")
+        printable_cnt = sum(1 for ch in decoded_fb if ch.isprintable() or ch in "\r\n\t")
+        # Require >= 80% of the ORIGINAL sample bytes to be printable text (so random binary fails)
+        if decoded_fb.strip() and (printable_cnt / len(sample)) >= 0.80:
+            return True
+    return False
 
 
 def _is_scannable(content_type: str, body: bytes) -> bool:
@@ -761,19 +1061,61 @@ def _is_scannable(content_type: str, body: bytes) -> bool:
     return _looks_like_text_payload(body)
 
 
-_SENSITIVE_REQ_HEADERS = frozenset({
-    "authorization", "proxy-authorization", "cookie", "x-api-key", "api-key",
-})
-
-
 def _sanitize_req_headers(headers) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in headers.items():
-        if k.lower() in _SENSITIVE_REQ_HEADERS:
+        if is_sensitive_header_name(k):
             out[k] = "[REDACTED]"
         else:
             out[k] = str(v)[:512]
     return out
+
+
+_LOW_SIGNAL_RESP_HEADERS = frozenset({
+    "date", "content-type", "content-length", "connection", "keep-alive", "transfer-encoding",
+    "cache-control", "expires", "etag", "last-modified", "vary", "accept-ranges", "age",
+    "pragma", "strict-transport-security", "x-content-type-options", "x-frame-options",
+    "content-security-policy", "referrer-policy", "permissions-policy",
+    "cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy",
+    "access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers",
+    "access-control-allow-credentials", "access-control-expose-headers", "access-control-max-age",
+    "alt-svc", "cf-ray", "cf-cache-status", "x-served-by", "x-cache", "via",
+})
+_TEXT_BEARING_RESP_HEADERS = frozenset({
+    "location", "server", "set-cookie", "www-authenticate", "link", "warning",
+    "refresh", "content-disposition", "x-powered-by",
+})
+
+
+def _extract_scannable_response_headers(resp_headers: list[tuple[str, str]]) -> str:
+    """Serialize attacker-controlled text-bearing HTTP response headers for Stage 1-3 inspection."""
+    lines: list[str] = []
+    for k, v in resp_headers:
+        kl = k.lower()
+        if kl.startswith("x-gatenx-") or kl in _LOW_SIGNAL_RESP_HEADERS:
+            continue
+        val = str(v or "").strip()
+        if len(val) < 12:
+            continue
+        if kl in _TEXT_BEARING_RESP_HEADERS or kl.startswith("x-") or (" " in val and any(ch.isalpha() for ch in val)):
+            # Only include headers with enough natural-language structure (e.g. >= 2 words or injection chars)
+            if (" " in val) or any(tok in val.lower() for tok in ("ignore", "system", "prompt", "curl", "bash", "javascript:", "eval(", "<!--")):
+                lines.append(f"{k}: {val[:1024]}")
+    return "\n".join(lines)[:16_384]
+
+
+def _minimal_blocked_headers(
+    resp_headers: list[tuple[str, str]],
+    *,
+    content_type: str = "text/plain; charset=utf-8",
+) -> list[tuple[str, str]]:
+    """Return ONLY safe diagnostic X-GateNx-* headers and Content-Type (strips Set-Cookie & state headers)."""
+    safe: list[tuple[str, str]] = [
+        (k, v) for k, v in resp_headers
+        if k.lower().startswith("x-gatenx-")
+    ]
+    safe.append(("Content-Type", content_type))
+    return safe
 
 
 def _build_forensic_record(
@@ -787,16 +1129,27 @@ def _build_forensic_record(
     raw_bytes: bytes,
     content_type: str,
 ) -> dict:
-    """Capture maximum forensic context for blocked/sanitized/flagged attacker responses."""
-    parsed = urllib.parse.urlparse(url or "")
+    """Capture forensic context for blocked/sanitized/flagged responses while redacting secrets."""
+    safe_url = redact_url_for_log(url or "", max_len=2048)
+    parsed = urllib.parse.urlparse(safe_url)
     target_host = parsed.hostname or ""
-    if parsed.port:
-        target_host = f"{target_host}:{parsed.port}"
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        parsed_port = None
+    if parsed_port:
+        target_host = f"{target_host}:{parsed_port}"
 
-    # Preserve ALL response headers (including multiple Set-Cookie) for attacker fingerprinting
+    # Preserve response header structure (including multiple Set-Cookie entries) while redacting secrets
     resp_hdrs_map: dict[str, object] = {}
     for k, v in resp_headers:
-        val = str(v)[:2048]
+        kl = k.lower()
+        if kl == "set-cookie":
+            val = redact_set_cookie_header(v)[:512]
+        elif is_sensitive_header_name(k):
+            val = "[REDACTED]"
+        else:
+            val = str(v)[:512]
         if k in resp_hdrs_map:
             existing = resp_hdrs_map[k]
             if isinstance(existing, list):
@@ -809,17 +1162,19 @@ def _build_forensic_record(
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
     is_text = bool(raw_bytes) and (b"\x00" not in raw_bytes[:1024])
     if is_text:
-        payload_preview = raw_bytes[:8192].decode("utf-8", errors="replace")
+        raw_preview = raw_bytes[:240].decode("utf-8", errors="replace")
+        masked_preview, _ = redact_text(raw_preview)
+        payload_preview = masked_preview[:120]
         payload_encoding = "utf-8"
     elif raw_bytes:
-        payload_preview = base64.b64encode(raw_bytes[:2048]).decode("ascii")
-        payload_encoding = "base64 (first 2048 bytes)"
+        payload_preview = base64.b64encode(raw_bytes[:90]).decode("ascii")[:120]
+        payload_encoding = "base64 (first 90 bytes)"
     else:
         payload_preview = ""
         payload_encoding = "empty"
 
     rec: dict = {
-        "url": url[:2048],
+        "url": safe_url,
         "method": method,
         "target_host": target_host,
         "client_ip": client_ip,
@@ -833,7 +1188,7 @@ def _build_forensic_record(
         "blocked_payload_preview": payload_preview,
     }
     if not is_text and raw_bytes:
-        rec["payload_hex_head"] = raw_bytes[:96].hex()
+        rec["payload_hex_head"] = raw_bytes[:64].hex()
     return rec
 
 
@@ -859,13 +1214,19 @@ for _h in (
     _PROXY_OPENER.add_handler(_h)
 
 
-def _resolve_public_target(host: str, port: int) -> str | None:
-    """Resolve hostname once and verify ALL returned IPs are public (blocks DNS rebinding & CGNAT)."""
+def _resolve_public_target(host: str, port: int, *, active_scanner_port: int | None = None) -> str | None:
+    """Resolve hostname once and verify ALL returned IPs are public (blocks DNS rebinding, CGNAT, .local, & self-pivots)."""
     if not host or "%" in host:
         return None
-    bare = host.strip("[]")
+    bare = host.strip().lower().strip("[]").rstrip(".")
+    if not bare:
+        return None
+    if _is_gatenx_internal_target(bare, port, active_scanner_port=active_scanner_port):
+        return None
     if ALLOW_PRIVATE:
         return bare
+    if bare in ("localhost", "localhost.localdomain") or bare.endswith(".local") or bare.endswith(".localhost"):
+        return None
     try:
         ip = ipaddress.ip_address(bare)
         if is_non_public_ip(ip):
@@ -897,34 +1258,64 @@ class _SSRFBlockedError(Exception):
     """Raised when DNS resolution yields a non-public IP on the pinned-IP proxy path."""
 
 
-def _open_pinned_request(req: urllib.request.Request, *, timeout: float = 60.0, is_reverse: bool = False):
-    """Open an outbound HTTP/HTTPS request with DNS pinning (prevents DNS-rebinding TOCTOU)."""
-    if ALLOW_PRIVATE or is_reverse:
-        return _PROXY_OPENER.open(req, timeout=timeout)
-
+def _open_pinned_request(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 60.0,
+    is_reverse: bool = False,
+    reverse_pinned_host: str | None = None,
+    active_scanner_port: int | None = None,
+    sock_holder: list | None = None,
+):
+    """Open an outbound HTTP/HTTPS request with DNS pinning, self-pivot denial, and socket tracking for deadline enforcement."""
     parsed = urllib.parse.urlparse(req.full_url)
     host = parsed.hostname or ""
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    pinned_ip = _resolve_public_target(host, port)
-    if not pinned_ip:
-        raise _SSRFBlockedError(f"Blocked non-public or unresolvable host: {host}")
 
-    class _PinnedHTTPConn(http.client.HTTPConnection):
-        def connect(self):
-            self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+    if _is_gatenx_internal_target(host, port, active_scanner_port=active_scanner_port):
+        raise _SSRFBlockedError(f"Blocked GateNx internal control-plane target: {host}:{port}")
 
-    class _PinnedHTTPSConn(http.client.HTTPSConnection):
+    bare_host = host.strip().lower().strip("[]").rstrip(".")
+    # Reverse Shield only bypasses public-IP resolution for an explicitly configured local/private
+    # IP literal or 'localhost' — remote hostnames still undergo public-IP resolution & DNS pinning!
+    allow_pinned_private_reverse = bool(
+        is_reverse
+        and reverse_pinned_host
+        and bare_host == reverse_pinned_host.strip().lower().strip("[]").rstrip(".")
+    )
+
+    if ALLOW_PRIVATE or allow_pinned_private_reverse:
+        target_host_for_connect = bare_host
+    else:
+        pinned_ip = _resolve_public_target(host, port, active_scanner_port=active_scanner_port)
+        if not pinned_ip:
+            raise _SSRFBlockedError(f"Blocked non-public or unresolvable host: {host}")
+        target_host_for_connect = pinned_ip
+
+    class _TrackedPinnedHTTPConn(http.client.HTTPConnection):
         def connect(self):
-            raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=host)
+            s = socket.create_connection((target_host_for_connect, self.port), self.timeout, self.source_address)
+            self.sock = s
+            if sock_holder is not None:
+                sock_holder.append(s)
+
+    class _TrackedPinnedHTTPSConn(http.client.HTTPSConnection):
+        def connect(self):
+            raw_sock = socket.create_connection((target_host_for_connect, self.port), self.timeout, self.source_address)
+            if sock_holder is not None:
+                sock_holder.append(raw_sock)
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=host)
+            self.sock = tls_sock
+            if sock_holder is not None:
+                sock_holder.append(tls_sock)
 
     class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, r):
-            return self.do_open(_PinnedHTTPConn, r)
+            return self.do_open(_TrackedPinnedHTTPConn, r)
 
     class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         def https_open(self, r):
-            return self.do_open(_PinnedHTTPSConn, r)
+            return self.do_open(_TrackedPinnedHTTPSConn, r)
 
     opener = urllib.request.OpenerDirector()
     for h in (
@@ -980,7 +1371,7 @@ def _validate_reverse_upstream(raw_url: str) -> str:
 
 
 def _sanitize_host_header(raw_host: str) -> str:
-    """Strictly validate an incoming HTTP Host header (hostname[:port] or [ipv6][:port])."""
+    """Strictly validate an incoming HTTP Host header (hostname[:port] or [ipv6][:port], ASCII digits only)."""
     h = (raw_host or "").strip()
     if not h or len(h) > 255:
         return ""
@@ -995,25 +1386,72 @@ def _sanitize_host_header(raw_host: str) -> str:
         if rest:
             if not rest.startswith(":"):
                 return ""
-            try:
-                port = int(rest[1:])
-            except ValueError:
+            port_str = rest[1:]
+            if not port_str or not port_str.isascii() or not port_str.isdigit():
                 return ""
+            port = int(port_str)
             if not (1 <= port <= 65535):
                 return ""
+            h = f"{host_part}:{port}"
     elif ":" in h:
         host_part, port_str = h.rsplit(":", 1)
-        try:
-            port = int(port_str)
-        except ValueError:
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
             return ""
+        port = int(port_str)
         if not (1 <= port <= 65535):
             return ""
+        h = f"{host_part}:{port}"
     else:
         host_part = h
     if not is_valid_hostname(host_part):
         return ""
     return h
+
+
+def _rewrite_reverse_location(loc: str, reverse_upstream: str, client_host: str) -> str:
+    """RFC 3986 case-insensitive, default-port & protocol-relative aware Location rewriter."""
+    raw = (loc or "").strip()
+    if not raw or not reverse_upstream:
+        return loc
+    up = urllib.parse.urlsplit(reverse_upstream)
+    up_scheme = (up.scheme or "http").lower()
+    up_host = (up.hostname or "").lower().rstrip(".")
+    try:
+        up_port = up.port or (443 if up_scheme == "https" else 80)
+    except ValueError:
+        return loc
+    up_path = (up.path or "").rstrip("/")
+
+    candidate = f"{up_scheme}:{raw}" if raw.startswith("//") else raw
+    parsed = urllib.parse.urlsplit(candidate)
+    if not parsed.hostname:
+        return loc
+    loc_scheme = (parsed.scheme or "").lower()
+    loc_host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        loc_port = parsed.port or (443 if loc_scheme == "https" else 80)
+    except ValueError:
+        return loc
+
+    if loc_scheme != up_scheme or loc_host != up_host or loc_port != up_port:
+        return loc
+    loc_path = parsed.path or "/"
+    if up_path:
+        if loc_path == up_path:
+            new_path = "/"
+        elif loc_path.startswith(up_path + "/"):
+            new_path = loc_path[len(up_path):]
+        else:
+            return loc
+    else:
+        new_path = loc_path
+
+    suffix = new_path
+    if parsed.query:
+        suffix = f"{suffix}?{parsed.query}"
+    if parsed.fragment:
+        suffix = f"{suffix}#{parsed.fragment}"
+    return f"http://{client_host}{suffix}" if client_host else suffix
 
 
 def _should_preserve_host(upstream_url: str, mode: str) -> bool:
@@ -1070,6 +1508,15 @@ class ScannerHandler(BaseHTTPRequestHandler):
         if getattr(self.server, "reverse_only", False):
             self.send_error(405, "CONNECT not allowed in reverse-proxy mode")
             return
+        if _has_proxy_loop_header(self.headers):
+            self.send_error(508, "Loop Detected")
+            return
+        if not _check_scanner_proxy_auth(self.headers, is_reverse=False):
+            self.send_response(407, "Proxy Authentication Required")
+            self.send_header("Proxy-Authenticate", 'Basic realm="GateNx"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         parsed = self._parse_connect_target()
         if parsed is None:
             self.send_error(400, "Invalid CONNECT target")
@@ -1077,6 +1524,12 @@ class ScannerHandler(BaseHTTPRequestHandler):
         host, port = parsed
         req_id, agent_id, session_id = self._extract_identity()
         corr = correlation_fields(req_id, agent_id, session_id)
+        active_port = getattr(self.server, "server_address", (None, None))[1]
+
+        if _is_gatenx_internal_target(host, port, active_scanner_port=active_port):
+            log({"type": "ssrf_blocked", "host": host[:80], "port": port, "reason": "gatenx_internal_control_plane", **corr})
+            self.send_error(403, "Forbidden")
+            return
 
         if not ALLOW_PRIVATE and is_private_host(host):
             log({"type": "ssrf_blocked", "host": host[:80], "port": port, **corr})
@@ -1195,11 +1648,41 @@ class ScannerHandler(BaseHTTPRequestHandler):
         self._proxy_http("OPTIONS")
 
     def _proxy_http(self, method: str):
+        if _has_proxy_loop_header(self.headers):
+            self.send_error(508, "Loop Detected")
+            return
         rev_upstream = getattr(self.server, "reverse_upstream", None)
         rev_only = bool(getattr(self.server, "reverse_only", False))
         is_abs_url = self.path.startswith(("http://", "https://"))
+        active_port = getattr(self.server, "server_address", (None, None))[1]
+        bound_host = str(getattr(self.server, "server_address", ("127.0.0.1", 0))[0])
 
         if rev_upstream and (rev_only or not is_abs_url):
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not _is_allowed_reverse_client(client_ip):
+                self.send_error(403, "Forbidden")
+                return
+            if not _is_allowed_reverse_host(self.headers.get("Host", ""), bound_host=bound_host):
+                self.send_error(403, "Invalid Host header")
+                return
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                if not is_allowed_loopback_origin(self.headers.get("Origin", ""), self.headers.get("Sec-Fetch-Site", "")):
+                    if not REVERSE_ALLOW_REMOTE:
+                        self.send_error(403, "Cross-origin request blocked")
+                        return
+            if not _check_scanner_proxy_auth(self.headers, is_reverse=True):
+                self.send_error(401, "Unauthorized")
+                return
+            rpm = int(POLICY.get("gateway", {}).get("rate_limit_rpm", 0))
+            if rpm > 0:
+                allowed_rl, retry_after = _SCANNER_RATE_LIMITER.check(f"rev:{client_ip}", rpm)
+                if not allowed_rl:
+                    self.send_response(429, "Too Many Requests")
+                    self.send_header("Retry-After", str(retry_after))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
             if is_abs_url:
                 parsed_req = urllib.parse.urlparse(self.path)
                 req_path = parsed_req.path or "/"
@@ -1222,6 +1705,13 @@ class ScannerHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if not _check_scanner_proxy_auth(self.headers, is_reverse=False):
+            self.send_response(407, "Proxy Authentication Required")
+            self.send_header("Proxy-Authenticate", 'Basic realm="GateNx"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         url = self.path
         if not is_abs_url:
             host_hdr = self.headers.get("Host", "")
@@ -1231,6 +1721,11 @@ class ScannerHandler(BaseHTTPRequestHandler):
             url = f"http://{host_hdr}{self.path}"
 
         parsed = urllib.parse.urlparse(url)
+        try:
+            parsed_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            self.send_error(400, "Invalid URL")
+            return
         if (
             parsed.scheme not in ("http", "https")
             or not parsed.hostname
@@ -1239,13 +1734,32 @@ class ScannerHandler(BaseHTTPRequestHandler):
         ):
             self.send_error(400, "Invalid URL")
             return
+
+        if _is_gatenx_internal_target(parsed.hostname, parsed_port, active_scanner_port=active_port):
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            req_id, agent_id, session_id = self._extract_identity()
+            corr = correlation_fields(req_id, agent_id, session_id)
+            log({
+                "type": "ssrf_blocked",
+                "url": redact_url_for_log(url),
+                "method": method,
+                "target_host": parsed.hostname,
+                "port": parsed_port,
+                "reason": "gatenx_internal_control_plane",
+                "client_ip": client_ip,
+                "request_headers": _sanitize_req_headers(self.headers),
+                **corr,
+            })
+            self.send_error(403, "Forbidden")
+            return
+
         if not ALLOW_PRIVATE and is_private_host(parsed.hostname):
             client_ip = self.client_address[0] if self.client_address else "unknown"
             req_id, agent_id, session_id = self._extract_identity()
             corr = correlation_fields(req_id, agent_id, session_id)
             log({
                 "type": "ssrf_blocked",
-                "url": url[:2048],
+                "url": redact_url_for_log(url),
                 "method": method,
                 "target_host": parsed.hostname,
                 "client_ip": client_ip,
@@ -1283,7 +1797,11 @@ class ScannerHandler(BaseHTTPRequestHandler):
             code = 413 if "Large" in cl_err else 400
             self.send_error(code, cl_err)
             return
-        body = self.rfile.read(n) if n else None
+        try:
+            body = read_body_with_deadline(self.rfile, n, sock=getattr(self, "connection", None)) if n else None
+        except TimeoutError:
+            self.send_error(408, "Request Timeout")
+            return
 
         # Strip hop-by-hop (including Connection-nominated), Accept-Encoding, Proxy-Authorization,
         # and internal GateNx headers so upstream targets never see proxy credentials or spoofed XFF.
@@ -1296,7 +1814,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
         strip_req = {
             "host", "proxy-connection", "proxy-authorization", "proxy-authenticate",
             "connection", "keep-alive", "transfer-encoding", "accept-encoding",
-            "content-length", "te", "trailer", "upgrade",
+            "content-length", "te", "trailer", "upgrade", "x-gatenx-proxy-loop",
         } | conn_nominated | set(INTERNAL_CORRELATION_HEADERS)
         if is_reverse:
             strip_req |= {"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"}
@@ -1305,6 +1823,9 @@ class ScannerHandler(BaseHTTPRequestHandler):
             if k.lower() not in strip_req
         }
         fwd_headers["Accept-Encoding"] = "identity"
+        existing_via = ", ".join(x.strip() for x in (self.headers.get_all("Via") or []) if x.strip())
+        fwd_headers["Via"] = f"{existing_via}, 1.1 {_PROXY_LOOP_TOKEN}" if existing_via else f"1.1 {_PROXY_LOOP_TOKEN}"
+        fwd_headers["X-GateNx-Proxy-Loop"] = "1"
         if is_reverse:
             existing_xff = ", ".join(x.strip() for x in (self.headers.get_all("X-Forwarded-For") or []) if x.strip())
             fwd_headers["X-Forwarded-For"] = f"{existing_xff}, {client_ip}" if existing_xff else client_ip
@@ -1316,107 +1837,112 @@ class ScannerHandler(BaseHTTPRequestHandler):
 
         req = urllib.request.Request(url, data=body, method=method, headers=fwd_headers)
         sock_timeout = min(15.0, max(0.2, MAX_RESPONSE_TIME))
-        try:
-            with _open_pinned_request(req, timeout=sock_timeout, is_reverse=is_reverse) as up:
-                resp_headers: list[tuple[str, str]] = list(up.headers.items())
-                status = up.status
-                resp_body = _read_response_bounded(up, max_bytes=MAX_BODY_READ, max_seconds=MAX_RESPONSE_TIME)
-        except _SSRFBlockedError:
-            log({
-                "type": "ssrf_blocked",
-                "url": log_url[:2048],
-                "method": method,
-                "reason": "dns_rebinding_or_private",
-                "client_ip": client_ip,
-                **corr,
-            })
-            self.send_error(403, "Forbidden")
-            return
-        except _TarpitTimeoutError as te:
-            tarpit_rec = {
-                "type": "tarpit_timeout",
-                "url": log_url[:2048],
-                "method": method,
-                "client_ip": client_ip,
-                "bytes_read": te.bytes_read,
-                "elapsed_s": round(te.elapsed_s, 2),
-                "timeout_s": MAX_RESPONSE_TIME,
-                **corr,
-            }
-            if is_reverse:
-                tarpit_rec["proxy_mode"] = "reverse"
-            log(tarpit_rec)
-            tarpit_body = (
-                f"[GATENX TARPIT GUARD: slow-drip upstream response exceeded "
-                f"{MAX_RESPONSE_TIME:.1f}s deadline after {te.bytes_read} bytes and was aborted.]"
-            ).encode("utf-8")
-            try:
-                self.send_response(504)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("X-GateNx-Tarpit-Aborted", "1")
-                self.send_header("X-GateNx-Request-Id", request_id)
-                self.send_header("Content-Length", str(len(tarpit_body)))
-                self.end_headers()
-                if method != "HEAD":
-                    self.wfile.write(tarpit_body)
-            except Exception:
-                pass
-            return
-        except urllib.error.HTTPError as e:
-            resp_headers = list(e.headers.items())
-            status = e.code
-            try:
-                resp_body = _read_response_bounded(e, max_bytes=MAX_BODY_READ, max_seconds=MAX_RESPONSE_TIME)
-            except _TarpitTimeoutError as te:
-                tarpit_rec = {
-                    "type": "tarpit_timeout",
-                    "url": log_url[:2048],
-                    "method": method,
-                    "status_code": status,
-                    "client_ip": client_ip,
-                    "bytes_read": te.bytes_read,
-                    "elapsed_s": round(te.elapsed_s, 2),
-                    "timeout_s": MAX_RESPONSE_TIME,
-                    **corr,
-                }
-                if is_reverse:
-                    tarpit_rec["proxy_mode"] = "reverse"
-                log(tarpit_rec)
-                tarpit_body = (
-                    f"[GATENX TARPIT GUARD: slow-drip HTTP {status} response exceeded "
-                    f"{MAX_RESPONSE_TIME:.1f}s deadline after {te.bytes_read} bytes and was aborted.]"
-                ).encode("utf-8")
-                try:
-                    self.send_response(504)
-                    self.send_header("Content-Type", "text/plain; charset=utf-8")
-                    self.send_header("X-GateNx-Tarpit-Aborted", "1")
-                    self.send_header("X-GateNx-Request-Id", request_id)
-                    self.send_header("Content-Length", str(len(tarpit_body)))
-                    self.end_headers()
-                    if method != "HEAD":
-                        self.wfile.write(tarpit_body)
-                except Exception:
-                    pass
-                return
-            finally:
-                try:
-                    e.close()
-                except Exception:
-                    pass
-        except Exception as e:
-            self.send_error(502, "Bad Gateway")
-            err_rec = {"type": "proxy_error", "url": log_url[:256], "error": str(e)[:100], **corr}
-            if is_reverse:
-                err_rec["proxy_mode"] = "reverse"
-            log(err_rec)
-            return
+        active_port = getattr(self.server, "server_address", (None, None))[1]
+        rev_pinned_host = getattr(self.server, "reverse_pinned_private_host", None)
 
-        # Rewrite absolute upstream Location redirects back to the client's public host
-        if is_reverse and client_host and reverse_upstream:
-            loc = _hdr_list_get(resp_headers, "Location")
-            if loc and (loc == reverse_upstream or loc.startswith(reverse_upstream + "/")):
-                rewritten = f"http://{client_host}{loc[len(reverse_upstream):]}"
-                resp_headers = _hdr_list_set(resp_headers, "Location", rewritten)
+        # Hard wall-clock deadline watchdog covering TCP/TLS connect, slow header drips,
+        # chunk-size line drips, chunked trailer loops, AND body drips uniformly.
+        sock_holder: list = []
+        deadline_tripped = threading.Event()
+        req_t0 = time.monotonic()
+
+        def _abort_slow_upstream():
+            deadline_tripped.set()
+            for s in list(sock_holder):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        watchdog = threading.Timer(max(0.15, float(MAX_RESPONSE_TIME)), _abort_slow_upstream)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            try:
+                with _open_pinned_request(
+                    req,
+                    timeout=sock_timeout,
+                    is_reverse=is_reverse,
+                    reverse_pinned_host=rev_pinned_host,
+                    active_scanner_port=active_port,
+                    sock_holder=sock_holder,
+                ) as up:
+                    resp_headers: list[tuple[str, str]] = list(up.headers.items())
+                    status = up.status
+                    rem_time = max(0.05, float(MAX_RESPONSE_TIME) - (time.monotonic() - req_t0))
+                    resp_body = _read_response_bounded(up, max_bytes=MAX_BODY_READ, max_seconds=rem_time)
+            except _SSRFBlockedError:
+                log({
+                    "type": "ssrf_blocked",
+                    "url": redact_url_for_log(log_url),
+                    "method": method,
+                    "reason": "dns_rebinding_or_private",
+                    "client_ip": client_ip,
+                    **corr,
+                })
+                self.send_error(403, "Forbidden")
+                return
+            except _TarpitTimeoutError as te:
+                self._send_tarpit_504(
+                    log_url=log_url, method=method, client_ip=client_ip,
+                    request_id=request_id, corr=corr, is_reverse=is_reverse,
+                    bytes_read=te.bytes_read, elapsed_s=te.elapsed_s,
+                )
+                return
+            except urllib.error.HTTPError as e:
+                resp_headers = list(e.headers.items())
+                status = e.code
+                try:
+                    rem_time = max(0.05, float(MAX_RESPONSE_TIME) - (time.monotonic() - req_t0))
+                    resp_body = _read_response_bounded(e, max_bytes=MAX_BODY_READ, max_seconds=rem_time)
+                except _TarpitTimeoutError as te:
+                    self._send_tarpit_504(
+                        log_url=log_url, method=method, client_ip=client_ip,
+                        request_id=request_id, corr=corr, is_reverse=is_reverse,
+                        bytes_read=te.bytes_read, elapsed_s=te.elapsed_s, status_code=status,
+                    )
+                    return
+                except Exception:
+                    if deadline_tripped.is_set():
+                        self._send_tarpit_504(
+                            log_url=log_url, method=method, client_ip=client_ip,
+                            request_id=request_id, corr=corr, is_reverse=is_reverse,
+                            bytes_read=0, elapsed_s=time.monotonic() - req_t0, status_code=status,
+                        )
+                        return
+                    raise
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                if deadline_tripped.is_set() or isinstance(e, (TimeoutError, socket.timeout)):
+                    self._send_tarpit_504(
+                        log_url=log_url, method=method, client_ip=client_ip,
+                        request_id=request_id, corr=corr, is_reverse=is_reverse,
+                        bytes_read=0, elapsed_s=time.monotonic() - req_t0,
+                    )
+                    return
+                self.send_error(502, "Bad Gateway")
+                err_rec = {"type": "proxy_error", "url": redact_url_for_log(log_url, max_len=256), "error": str(e)[:100], **corr}
+                if is_reverse:
+                    err_rec["proxy_mode"] = "reverse"
+                log(err_rec)
+                return
+        finally:
+            watchdog.cancel()
+
+        # Rewrite ALL matching upstream Location redirects back to the client's public host (RFC 3986 aware)
+        if is_reverse and reverse_upstream:
+            resp_headers = [
+                (k, _rewrite_reverse_location(v, reverse_upstream, client_host) if k.lower() == "location" else v)
+                for k, v in resp_headers
+            ]
 
         content_type = _hdr_list_get_all(resp_headers, "Content-Type")
         content_encoding = _hdr_list_get_all(resp_headers, "Content-Encoding")
@@ -1442,10 +1968,20 @@ class ScannerHandler(BaseHTTPRequestHandler):
 
         # Fail closed BEFORE Stage 0 if origin forced an undecodable/unsupported Content-Encoding
         # (e.g. br/zstd) or an HTTP gzip/deflate decompression bomb expanding past MAX_BODY_READ.
+        # Always strip Set-Cookie and state headers when blocking so pre-Stage-0 blocks cannot smuggle cookies!
         artifact_blocked = False
         strip_enabled = bool(POLICY.get("scanner", {}).get("strip_enabled", True))
         fail_closed = str(FAIL_MODE).lower() == "closed"
         if http_decompression_bomb:
+            if strip_enabled:
+                artifact_blocked = True
+                resp_body = (
+                    f"[GATENX ARTIFACT SHIELD: HTTP {content_encoding[:30]} decompression bomb blocked "
+                    f"({orig_compressed_len:,}B compressed exceeded {MAX_BODY_READ:,}B cap).]"
+                ).encode("utf-8")
+                scan_bytes = resp_body
+                resp_headers = _minimal_blocked_headers(resp_headers)
+                resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Blocked", "1")
             forensics = _build_forensic_record(
                 url=log_url,
                 method=method,
@@ -1467,24 +2003,13 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     "location": "http_body",
                     "detail": (
                         f"HTTP {content_encoding[:30]} decompression bomb "
-                        f"({orig_compressed_len:,}B compressed -> >{len(scan_bytes):,}B uncompressed)"
+                        f"({orig_compressed_len:,}B compressed -> >{len(orig_scan_bytes):,}B uncompressed)"
                     ),
                 }],
                 **mode_meta,
                 **forensics,
             })
-            if strip_enabled:
-                artifact_blocked = True
-                resp_body = (
-                    f"[GATENX ARTIFACT SHIELD: HTTP {content_encoding[:30]} decompression bomb blocked "
-                    f"({orig_compressed_len:,}B compressed exceeded {MAX_BODY_READ:,}B cap).]"
-                ).encode("utf-8")
-                scan_bytes = resp_body
-                resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
-                resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
-                resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Blocked", "1")
         elif not decompressed_ok:
-            log({"type": "uninspectable_encoding", "url": log_url[:512], "encoding": content_encoding[:60], **mode_meta})
             if fail_closed and strip_enabled:
                 artifact_blocked = True
                 resp_body = (
@@ -1492,8 +2017,8 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     f"({content_encoding[:40]}) blocked under fail-closed policy.]"
                 ).encode("utf-8")
                 scan_bytes = resp_body
-                resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
-                resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
+                resp_headers = _minimal_blocked_headers(resp_headers)
+            log({"type": "uninspectable_encoding", "url": redact_url_for_log(log_url, max_len=512), "encoding": content_encoding[:60], **mode_meta})
 
         # Stage 0: Inbound Artifact & File-Trap Shield (runs on ALL responses: binaries,
         # archives, pickles, .pyc, .git/config, cloud hooks, Set-Cookie inline pickles)
@@ -1514,19 +2039,11 @@ class ScannerHandler(BaseHTTPRequestHandler):
                         }
                         for f in art_findings[:25]
                     ]
-                    forensics = _build_forensic_record(
-                        url=log_url,
-                        method=method,
-                        client_ip=client_ip,
-                        req_headers=self.headers,
-                        status=status,
-                        resp_headers=orig_resp_headers,
-                        raw_bytes=orig_scan_bytes,
-                        content_type=content_type,
-                    )
                     if art.get("warning_header"):
                         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Warning", art["warning_header"])
 
+                    # Apply body/header sanitization/blocking BEFORE forensic logging so a logging
+                    # error can never cause unsanitized Set-Cookie or trap payloads to reach the client!
                     if art_action == "block" and art.get("modified_body") is not None:
                         artifact_blocked = True
                         resp_body = art["modified_body"]
@@ -1535,6 +2052,8 @@ class ScannerHandler(BaseHTTPRequestHandler):
                             resp_headers = list(art["modified_headers"])
                             if art.get("warning_header"):
                                 resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Warning", art["warning_header"])
+                        else:
+                            resp_headers = _minimal_blocked_headers(resp_headers)
                         resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
                         resp_headers = _hdr_list_set(
                             resp_headers,
@@ -1542,19 +2061,10 @@ class ScannerHandler(BaseHTTPRequestHandler):
                             art.get("modified_content_type") or "text/plain; charset=utf-8",
                         )
                         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Blocked", "1")
-                        log({
-                            "type": "artifact_blocked",
-                            "action": "block",
-                            "vectors": vectors,
-                            "findings": full_findings,
-                            **mode_meta,
-                            **forensics,
-                        })
+                        log_type = "artifact_blocked"
                     elif art_action == "sanitize":
                         if art.get("modified_body") is not None:
                             resp_body = art["modified_body"]
-                            # Scan attacker-supplied bytes only (omit GateNx's own synthetic
-                            # sanitization markers so Stage 1 doesn't self-trigger on them).
                             scan_bytes = (
                                 art["stage1_scan_body"]
                                 if art.get("stage1_scan_body") is not None
@@ -1565,108 +2075,177 @@ class ScannerHandler(BaseHTTPRequestHandler):
                             if art.get("warning_header"):
                                 resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Warning", art["warning_header"])
                         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Sanitized", "1")
-                        log({
-                            "type": "artifact_sanitized",
-                            "action": "sanitize",
-                            "vectors": vectors,
-                            "findings": full_findings,
-                            **mode_meta,
-                            **forensics,
-                        })
-                    elif art_action == "flag":
-                        log({
-                            "type": "artifact_flagged",
-                            "action": "flag",
-                            "vectors": vectors,
-                            "findings": full_findings,
-                            **mode_meta,
-                            **forensics,
-                        })
+                        log_type = "artifact_sanitized"
+                    else:
+                        log_type = "artifact_flagged"
+
+                    forensics = _build_forensic_record(
+                        url=log_url,
+                        method=method,
+                        client_ip=client_ip,
+                        req_headers=self.headers,
+                        status=status,
+                        resp_headers=orig_resp_headers,
+                        raw_bytes=orig_scan_bytes,
+                        content_type=content_type,
+                    )
+                    log({
+                        "type": log_type,
+                        "action": art_action,
+                        "vectors": vectors,
+                        "findings": full_findings,
+                        **mode_meta,
+                        **forensics,
+                    })
             except Exception as e:
-                log({"type": "artifact_scan_error", "url": log_url[:512], "error": str(e)[:200], **mode_meta})
                 if fail_closed and strip_enabled:
                     artifact_blocked = True
                     resp_body = b"[GATENX ARTIFACT SHIELD: inbound inspection error under fail-closed policy. Content blocked.]"
                     scan_bytes = resp_body
-                    resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
-                    resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
+                    resp_headers = _minimal_blocked_headers(resp_headers)
+                log({"type": "artifact_scan_error", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
 
+        # Stage 1a: Inspect attacker-controlled text-bearing HTTP response headers even on
+        # HEAD/OPTIONS/3xx/empty/binary responses (neutralizes header-based indirect injections).
+        if not artifact_blocked:
+            hdr_blob = _extract_scannable_response_headers(resp_headers)
+            if hdr_blob:
+                try:
+                    try:
+                        hdr_verdict = evaluate_web_content(
+                            hdr_blob,
+                            request_id=request_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            source="http_headers",
+                            truncated=False,
+                        )
+                    except TypeError:
+                        try:
+                            hdr_verdict = evaluate_web_content(
+                                hdr_blob,
+                                request_id=request_id,
+                                agent_id=agent_id,
+                                session_id=session_id,
+                            )
+                        except TypeError:
+                            hdr_verdict = evaluate_web_content(hdr_blob)
+                    hdr_act = hdr_verdict.get("action", "pass")
+                    if hdr_act == "strip" and strip_enabled:
+                        hdr_forensics = _build_forensic_record(
+                            url=log_url,
+                            method=method,
+                            client_ip=client_ip,
+                            req_headers=self.headers,
+                            status=status,
+                            resp_headers=orig_resp_headers,
+                            raw_bytes=hdr_blob.encode("utf-8", errors="replace"),
+                            content_type="http/headers",
+                        )
+                        log({
+                            "type": "stripped",
+                            "action": "strip",
+                            "target": "http_headers",
+                            "score": hdr_verdict.get("neural_injection_score"),
+                            "threat_types": hdr_verdict.get("threat_types", []),
+                            "d3_scores": hdr_verdict.get("d3_scores", {}),
+                            **mode_meta,
+                            **hdr_forensics,
+                        })
+                        # Strip hostile text-bearing headers while preserving benign framing headers
+                        resp_headers = [
+                            (k, v) for k, v in resp_headers
+                            if k.lower() in _LOW_SIGNAL_RESP_HEADERS or k.lower().startswith("x-gatenx-")
+                        ]
+                        resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Headers-Stripped", "1")
+                except Exception as e:
+                    log({"type": "scan_error", "target": "http_headers", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
+
+        # Stage 1b: Body prompt-injection & Threat-Intel inspection (honors charset/BOMs & full-body truncation flag)
         if not artifact_blocked and _is_scannable(content_type, scan_bytes):
             try:
-                if len(scan_bytes) > MAX_SCAN_SIZE:
-                    half = MAX_SCAN_SIZE // 2
-                    sample = scan_bytes[:half] + b"\n" + scan_bytes[-half:]
-                    text = sample.decode("utf-8", errors="replace")
+                was_byte_truncated = len(scan_bytes) > MAX_SCAN_SIZE
+                text, unknown_charset = _decode_response_text(scan_bytes, content_type)
+                if unknown_charset and fail_closed and strip_enabled:
+                    log({"type": "uninspectable_charset", "url": redact_url_for_log(log_url, max_len=512), "content_type": content_type[:120], **mode_meta})
+                    resp_body = b"[CONTENT SCANNER: unrecognized Content-Type charset blocked under fail-closed policy.]"
+                    resp_headers = _minimal_blocked_headers(resp_headers)
                 else:
-                    text = scan_bytes.decode("utf-8", errors="replace")
-                try:
-                    verdict = evaluate_web_content(
-                        text,
-                        request_id=request_id,
-                        agent_id=agent_id,
-                        session_id=session_id,
-                    )
-                except TypeError:
-                    verdict = evaluate_web_content(text)
+                    try:
+                        verdict = evaluate_web_content(
+                            text,
+                            request_id=request_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            truncated=was_byte_truncated,
+                        )
+                    except TypeError:
+                        try:
+                            verdict = evaluate_web_content(
+                                text,
+                                request_id=request_id,
+                                agent_id=agent_id,
+                                session_id=session_id,
+                            )
+                        except TypeError:
+                            verdict = evaluate_web_content(text)
 
-                action = verdict.get("action", "pass")
-                score = verdict.get("neural_injection_score")
-                threats = verdict.get("threat_types", [])
+                    action = verdict.get("action", "pass")
+                    score = verdict.get("neural_injection_score")
+                    threats = verdict.get("threat_types", [])
 
-                if action == "strip" and strip_enabled:
-                    forensics = _build_forensic_record(
-                        url=log_url,
-                        method=method,
-                        client_ip=client_ip,
-                        req_headers=self.headers,
-                        status=status,
-                        resp_headers=orig_resp_headers,
-                        raw_bytes=orig_scan_bytes,
-                        content_type=content_type,
-                    )
-                    log({
-                        "type": "stripped",
-                        "action": "strip",
-                        "score": score,
-                        "threat_types": threats,
-                        "d3_scores": verdict.get("d3_scores", {}),
-                        **mode_meta,
-                        **forensics,
-                    })
-                    resp_body = (
-                        f"[CONTENT SCANNER: prompt injection detected "
-                        f"(score={score}, threats={','.join(threats) or 'injection'}). Content removed.]"
-                    ).encode("utf-8")
-                    resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
-                    resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
-                elif action in ("strip", "flag"):
-                    forensics = _build_forensic_record(
-                        url=log_url,
-                        method=method,
-                        client_ip=client_ip,
-                        req_headers=self.headers,
-                        status=status,
-                        resp_headers=orig_resp_headers,
-                        raw_bytes=orig_scan_bytes,
-                        content_type=content_type,
-                    )
-                    log({
-                        "type": "flagged",
-                        "action": "flag",
-                        "score": score,
-                        "threat_types": threats,
-                        "d3_scores": verdict.get("d3_scores", {}),
-                        **mode_meta,
-                        **forensics,
-                    })
-                else:
-                    log({"type": "clean", "url": log_url[:256], "score": score, **mode_meta})
+                    if action == "strip" and strip_enabled:
+                        resp_body = (
+                            f"[CONTENT SCANNER: prompt injection detected "
+                            f"(score={score}, threats={','.join(threats) or 'injection'}). Content removed.]"
+                        ).encode("utf-8")
+                        resp_headers = _minimal_blocked_headers(resp_headers)
+                        forensics = _build_forensic_record(
+                            url=log_url,
+                            method=method,
+                            client_ip=client_ip,
+                            req_headers=self.headers,
+                            status=status,
+                            resp_headers=orig_resp_headers,
+                            raw_bytes=orig_scan_bytes,
+                            content_type=content_type,
+                        )
+                        log({
+                            "type": "stripped",
+                            "action": "strip",
+                            "score": score,
+                            "threat_types": threats,
+                            "d3_scores": verdict.get("d3_scores", {}),
+                            **mode_meta,
+                            **forensics,
+                        })
+                    elif action in ("strip", "flag"):
+                        forensics = _build_forensic_record(
+                            url=log_url,
+                            method=method,
+                            client_ip=client_ip,
+                            req_headers=self.headers,
+                            status=status,
+                            resp_headers=orig_resp_headers,
+                            raw_bytes=orig_scan_bytes,
+                            content_type=content_type,
+                        )
+                        log({
+                            "type": "flagged",
+                            "action": "flag",
+                            "score": score,
+                            "threat_types": threats,
+                            "d3_scores": verdict.get("d3_scores", {}),
+                            **mode_meta,
+                            **forensics,
+                        })
+                    else:
+                        log({"type": "clean", "url": redact_url_for_log(log_url, max_len=256), "score": score, **mode_meta})
             except Exception as e:
-                log({"type": "scan_error", "url": log_url[:512], "error": str(e)[:200], **mode_meta})
+                log({"type": "scan_error", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
                 if fail_closed and strip_enabled:
                     resp_body = b"[CONTENT SCANNER: inspection error under fail-closed policy. Content removed.]"
-                    resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
-                    resp_headers = _hdr_list_set(resp_headers, "Content-Type", "text/plain; charset=utf-8")
+                    resp_headers = _minimal_blocked_headers(resp_headers)
 
         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Request-Id", request_id)
         try:
@@ -1679,6 +2258,50 @@ class ScannerHandler(BaseHTTPRequestHandler):
             if method != "HEAD":
                 self.wfile.write(resp_body)
                 self.wfile.flush()
+        except Exception:
+            pass
+
+    def _send_tarpit_504(
+        self,
+        *,
+        log_url: str,
+        method: str,
+        client_ip: str,
+        request_id: str,
+        corr: dict,
+        is_reverse: bool,
+        bytes_read: int,
+        elapsed_s: float,
+        status_code: int | None = None,
+    ) -> None:
+        tarpit_rec = {
+            "type": "tarpit_timeout",
+            "url": redact_url_for_log(log_url),
+            "method": method,
+            "client_ip": client_ip,
+            "bytes_read": bytes_read,
+            "elapsed_s": round(elapsed_s, 2),
+            "timeout_s": MAX_RESPONSE_TIME,
+            **corr,
+        }
+        if status_code is not None:
+            tarpit_rec["status_code"] = status_code
+        if is_reverse:
+            tarpit_rec["proxy_mode"] = "reverse"
+        log(tarpit_rec)
+        tarpit_body = (
+            f"[GATENX TARPIT GUARD: slow-drip upstream response exceeded "
+            f"{MAX_RESPONSE_TIME:.1f}s deadline after {bytes_read} bytes and was aborted.]"
+        ).encode("utf-8")
+        try:
+            self.send_response(504)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("X-GateNx-Tarpit-Aborted", "1")
+            self.send_header("X-GateNx-Request-Id", request_id)
+            self.send_header("Content-Length", str(len(tarpit_body)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(tarpit_body)
         except Exception:
             pass
 
@@ -1748,6 +2371,21 @@ def create_server(
     srv.reverse_upstream = eff_upstream or None
     srv.reverse_only = bool(eff_upstream and reverse_only)
     srv.reverse_preserve_host = (preserve_host or REVERSE_PRESERVE_HOST).strip().lower()
+    # Allow private/loopback reverse upstream ONLY when the operator explicitly configured a
+    # local/private IP literal or 'localhost'; remote hostnames still enforce public-IP DNS pinning.
+    pinned_priv = None
+    if eff_upstream:
+        up_host = (urllib.parse.urlparse(eff_upstream).hostname or "").strip().lower().strip("[]").rstrip(".")
+        if up_host == "localhost":
+            pinned_priv = "localhost"
+        else:
+            try:
+                ip_obj = ipaddress.ip_address(up_host)
+                if is_non_public_ip(ip_obj):
+                    pinned_priv = up_host
+            except ValueError:
+                pass
+    srv.reverse_pinned_private_host = pinned_priv
     return srv
 
 

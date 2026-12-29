@@ -14,7 +14,13 @@ import threading
 import time
 from pathlib import Path
 
-MODEL_ID = os.environ.get("GATENX_CLASSIFIER_MODEL", "Horizon-Labs/prompt-injection-guard-small")
+from gatenx.config import sanitize_surrogates
+
+DEFAULT_MODEL_ID = "Horizon-Labs/prompt-injection-guard-small"
+DEFAULT_MODEL_REVISION = "e06f9626dc214338093993e1ac7a6bc687b1a555"
+MODEL_ID = os.environ.get("GATENX_CLASSIFIER_MODEL", DEFAULT_MODEL_ID)
+_rev_env = os.environ.get("GATENX_MODEL_REVISION", "").strip()
+MODEL_REVISION: str | None = _rev_env or (DEFAULT_MODEL_REVISION if MODEL_ID == DEFAULT_MODEL_ID else None)
 BACKEND = os.environ.get("GATENX_BACKEND", "auto").strip().lower()
 ONNX_MODEL_PATH = os.environ.get("GATENX_ONNX_MODEL", "").strip()
 _RETRY_SECS = 60.0
@@ -42,8 +48,9 @@ class _RawOnnxClassifier:
         except ImportError:
             _np = None
 
+        safe_text = sanitize_surrogates(text)
         enc = self._tokenizer(
-            text,
+            safe_text,
             truncation=truncation,
             max_length=max_length,
             return_tensors="np",
@@ -92,6 +99,10 @@ def _find_cached_onnx() -> Path | None:
     return None
 
 
+def _revision_kwargs() -> dict:
+    return {"revision": MODEL_REVISION} if MODEL_REVISION else {}
+
+
 def _download_onnx_from_hub() -> Path | None:
     if importlib.util.find_spec("huggingface_hub") is None:
         return None
@@ -103,10 +114,11 @@ def _download_onnx_from_hub() -> Path | None:
         "model_quantized.onnx",
         "model.onnx",
     )
+    rev_kw = _revision_kwargs()
     for local_only in (True, False):
         for filename in candidates:
             try:
-                return Path(hf_hub_download(MODEL_ID, filename, local_files_only=local_only))
+                return Path(hf_hub_download(MODEL_ID, filename, local_files_only=local_only, **rev_kw))
             except Exception:
                 continue
     return None
@@ -115,12 +127,19 @@ def _download_onnx_from_hub() -> Path | None:
 def _load_torch_classifier():
     from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
 
+    rev_kw = _revision_kwargs()
     try:
-        tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
-        mdl = AutoModelForSequenceClassification.from_pretrained(MODEL_ID, local_files_only=True)
+        tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True, **rev_kw)
+        mdl = AutoModelForSequenceClassification.from_pretrained(
+            MODEL_ID, local_files_only=True, use_safetensors=True, **rev_kw
+        )
         return pipeline("text-classification", model=mdl, tokenizer=tok, device=-1)
     except OSError:
-        return pipeline("text-classification", model=MODEL_ID, device=-1)
+        tok = AutoTokenizer.from_pretrained(MODEL_ID, **rev_kw)
+        mdl = AutoModelForSequenceClassification.from_pretrained(
+            MODEL_ID, use_safetensors=True, **rev_kw
+        )
+        return pipeline("text-classification", model=mdl, tokenizer=tok, device=-1)
 
 
 def _load_onnx_classifier():
@@ -128,14 +147,15 @@ def _load_onnx_classifier():
     import onnxruntime as ort
     from transformers import AutoConfig, AutoTokenizer
 
+    rev_kw = _revision_kwargs()
     onnx_path = _find_cached_onnx() or _download_onnx_from_hub()
     if onnx_path is not None:
         try:
-            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
-            cfg = AutoConfig.from_pretrained(MODEL_ID, local_files_only=True)
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True, **rev_kw)
+            cfg = AutoConfig.from_pretrained(MODEL_ID, local_files_only=True, **rev_kw)
         except OSError:
-            tok = AutoTokenizer.from_pretrained(MODEL_ID)
-            cfg = AutoConfig.from_pretrained(MODEL_ID)
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, **rev_kw)
+            cfg = AutoConfig.from_pretrained(MODEL_ID, **rev_kw)
 
         id2label = getattr(cfg, "id2label", None) or {0: "SAFE", 1: "INJECTION"}
         session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
@@ -147,11 +167,11 @@ def _load_onnx_classifier():
         from transformers import pipeline
 
         try:
-            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
-            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID, local_files_only=True)
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True, **rev_kw)
+            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID, local_files_only=True, **rev_kw)
         except OSError:
-            tok = AutoTokenizer.from_pretrained(MODEL_ID)
-            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID)
+            tok = AutoTokenizer.from_pretrained(MODEL_ID, **rev_kw)
+            mdl = ORTModelForSequenceClassification.from_pretrained(MODEL_ID, **rev_kw)
         return pipeline("text-classification", model=mdl, tokenizer=tok)
 
     raise FileNotFoundError(
@@ -217,8 +237,9 @@ def classify_chunk(chunk: str, clf=None, max_length: int = 2048) -> float:
     model = clf if clf is not None else get_shared_classifier()
     if model is None:
         return -1.0
+    safe_chunk = sanitize_surrogates(chunk)
     with _infer_lock:
-        result = model(chunk, truncation=True, max_length=max_length)
+        result = model(safe_chunk, truncation=True, max_length=max_length)
     label = result[0]["label"]
     score = float(result[0]["score"])
     return score if label == "INJECTION" else 1.0 - score

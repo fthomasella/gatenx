@@ -349,9 +349,11 @@ export GATENX_UPSTREAM="http://your-backend:port"
 | `GATENX_POLICY` | *(unset)* | Path to a custom YAML or JSON policy file |
 | `GATENX_PROFILE` | `generic` | Directive persona: `generic` or `pentest` |
 | `GATENX_HOST` / `GATENX_PORT` | `127.0.0.1` / `9099` | Gateway bind address (Dashboard stays localhost-only unless `--dashboard-host` is set) |
-| `GATENX_API_KEY` | *(unset)* | Optional Bearer / `x-api-key` auth on the gateway |
-| `GATENX_ADMIN_TOKEN` | *(auto-generated in RAM)* | Admin token required for Dashboard `POST /api/settings` (printed on startup; never leaked to `GET /` or `gatenx run` child agents) |
+| `GATENX_API_KEY` | *(unset)* | Optional Bearer / `x-api-key` auth on the Gateway (`:9099`) and Threat Intel (`:9097`) |
+| `GATENX_ADMIN_TOKEN` | *(auto-generated in RAM)* | Admin token (>=32 chars) required for all Dashboard `/api/*` endpoints (`summary`, `settings`, `export`; never leaked to `GET /` or `gatenx run` child agents) |
 | `GATENX_DASHBOARD_READONLY` | `0` | Set `1` (or `--lock-settings`) to lock Dashboard `POST /api/settings` read-only |
+| `SCANNER_PROXY_KEY` | *(unset)* | Optional proxy auth key (`Proxy-Authorization` `407` / Bearer `401`) on `:8888` & Reverse Shield |
+| `GATENX_MODEL_REVISION` | *(pinned commit SHA)* | HuggingFace commit SHA for the 141M neural classifier (loaded with `use_safetensors=True`) |
 | `GATENX_UPSTREAM` | `http://localhost:11434` | Default LLM backend URL |
 | `MODEL_ROUTES` | *(default provider map)* | JSON map of model-prefix → backend URL |
 | `GATENX_D3_MODEL` | *(auto-detected)* | Ollama `d3` decision model name |
@@ -375,12 +377,9 @@ export GATENX_UPSTREAM="http://your-backend:port"
 See [`docs/test-guide.md`](docs/test-guide.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ```bash
-# Run all 7 core security, artifact, multi-agent, settings, CLI & audit-regression suites (zero deps):
-for s in test_security.py test_policy_and_arch.py test_artifact_defense.py \
-         test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py \
-         test_audit_regressions.py; do
-  python "tests/$s"
-done
+# Run all 10 core security, artifact, multi-agent, settings, CLI & Wave 1-3 E2E suites (zero deps):
+python -m unittest discover -s tests -p "test_*.py" -v
+python tests/test_artifact_defense.py
 
 # End-to-end neural + Ollama d3 smoke test:
 python tests/test_e2e.py

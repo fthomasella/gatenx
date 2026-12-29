@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from gatenx.config import DATA_DIR, OLLAMA_URL
-from gatenx.policy import PRESETS, load_policy
+from gatenx.policy import PRESETS, apply_env_overrides, load_policy
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
 _SETTINGS_LOCK = threading.Lock()
@@ -131,13 +131,28 @@ def validate_and_merge_settings(current: dict[str, Any], incoming: dict[str, Any
             errors.append(f"Invalid mode '{m}' (must be monitor, balanced, or strict)")
         else:
             merged["mode"] = m
-            # When preset mode changes and caller did not explicitly override assessment_mode/action_mode, align defaults
-            if "gateway" not in incoming or "assessment_mode" not in (incoming.get("gateway") or {}):
-                merged["gateway"]["assessment_mode"] = PRESETS[m]["gateway"]["assessment_mode"]
-            if "scanner" not in incoming or "strip_enabled" not in (incoming.get("scanner") or {}):
-                merged["scanner"]["strip_enabled"] = PRESETS[m]["scanner"]["strip_enabled"]
-            if "scanner" not in incoming or "artifact_shield" not in (incoming.get("scanner") or {}):
-                merged["scanner"]["artifact_shield"]["action_mode"] = PRESETS[m]["scanner"]["artifact_shield"]["action_mode"]
+            preset = PRESETS[m]
+            inc_gw = incoming.get("gateway") if isinstance(incoming.get("gateway"), dict) else {}
+            inc_sc = incoming.get("scanner") if isinstance(incoming.get("scanner"), dict) else {}
+            inc_ash = inc_sc.get("artifact_shield") if isinstance(inc_sc.get("artifact_shield"), dict) else {}
+            inc_ic = incoming.get("intel") if isinstance(incoming.get("intel"), dict) else {}
+            # Reset ALL preset-controlled security toggles unless explicitly overridden by caller
+            if "assessment_mode" not in inc_gw:
+                merged["gateway"]["assessment_mode"] = preset["gateway"]["assessment_mode"]
+            if "spotlighting" not in inc_gw:
+                merged["gateway"]["spotlighting"] = bool(preset["gateway"]["spotlighting"])
+            if "use_intel" not in inc_sc:
+                merged["scanner"]["use_intel"] = bool(preset["scanner"]["use_intel"])
+            if "strip_enabled" not in inc_sc:
+                merged["scanner"]["strip_enabled"] = bool(preset["scanner"]["strip_enabled"])
+            if "enabled" not in inc_ash:
+                merged["scanner"]["artifact_shield"]["enabled"] = bool(preset["scanner"]["artifact_shield"]["enabled"])
+            if "action_mode" not in inc_ash:
+                merged["scanner"]["artifact_shield"]["action_mode"] = preset["scanner"]["artifact_shield"]["action_mode"]
+            if "block_sdk_hooks" not in inc_ash:
+                merged["scanner"]["artifact_shield"]["block_sdk_hooks"] = bool(preset["scanner"]["artifact_shield"]["block_sdk_hooks"])
+            if "fast_path_threshold" not in inc_ic:
+                merged["intel"]["fast_path_threshold"] = float(preset["intel"]["fast_path_threshold"])
 
     if "profile" in incoming:
         prof = str(incoming["profile"]).strip().lower()
@@ -282,30 +297,58 @@ def redact_settings_for_api(settings: dict[str, Any]) -> dict[str, Any]:
     return pub
 
 
-def build_policy_from_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """Convert a persisted settings dict into the full runtime policy dict."""
-    mode = str(settings.get("mode", "strict")).lower()
-    pol = copy.deepcopy(PRESETS.get(mode, PRESETS["strict"]))
+def build_policy_from_settings(settings: dict[str, Any], *, honor_env: bool = True) -> dict[str, Any]:
+    """Convert a persisted settings dict into the full runtime policy dict.
+
+    When `honor_env=True` (startup default), explicit environment variables (such as
+    `GATENX_ENFORCE_USER`, `GATENX_MODE`, `GATENX_SPOTLIGHT`, `GATENX_REDACT_PII`, `GATENX_RPM`)
+    retain highest precedence over `settings.json`.
+    """
+    env_mode = os.environ.get("GATENX_MODE", "").strip().lower() if honor_env else ""
+    mode = env_mode if env_mode in PRESETS else str(settings.get("mode", "strict")).lower()
+    if mode not in PRESETS:
+        mode = "strict"
+    pol = copy.deepcopy(PRESETS[mode])
     pol["mode"] = mode
     pol["profile"] = str(settings.get("profile", "generic")).lower()
 
+    # Only overlay settings.json toggles if GATENX_MODE did not explicitly switch preset
+    settings_mode = str(settings.get("mode", "strict")).lower()
+    mode_overridden = bool(env_mode and env_mode in PRESETS and env_mode != settings_mode)
+
     gw = settings.get("gateway", {})
-    for k in ("assessment_mode", "inject_directive", "spotlighting", "outbound_audit", "pii_redaction", "rate_limit_rpm"):
+    for k in ("assessment_mode", "inject_directive", "spotlighting", "outbound_audit", "pii_redaction", "rate_limit_rpm", "enforce_user_role"):
         if k in gw:
+            if mode_overridden and k in ("assessment_mode", "spotlighting"):
+                continue
             pol["gateway"][k] = gw[k]
 
     sc = settings.get("scanner", {})
     for k in ("use_intel", "strip_enabled", "bypass_domains"):
         if k in sc:
+            if mode_overridden and k in ("use_intel", "strip_enabled"):
+                continue
             pol["scanner"][k] = copy.deepcopy(sc[k])
     if isinstance(sc.get("artifact_shield"), dict):
-        pol["scanner"]["artifact_shield"] = _deep_merge(
-            pol["scanner"].get("artifact_shield", {}), sc["artifact_shield"]
-        )
+        if mode_overridden:
+            ash_copy = {
+                k: v for k, v in sc["artifact_shield"].items()
+                if k not in ("enabled", "action_mode", "block_sdk_hooks")
+            }
+            pol["scanner"]["artifact_shield"] = _deep_merge(
+                pol["scanner"].get("artifact_shield", {}), ash_copy
+            )
+        else:
+            pol["scanner"]["artifact_shield"] = _deep_merge(
+                pol["scanner"].get("artifact_shield", {}), sc["artifact_shield"]
+            )
 
     ic = settings.get("intel", {})
-    if "fast_path_threshold" in ic:
+    if "fast_path_threshold" in ic and not mode_overridden:
         pol["intel"]["fast_path_threshold"] = float(ic["fast_path_threshold"])
+
+    if honor_env:
+        apply_env_overrides(pol)
 
     return pol
 
@@ -322,9 +365,9 @@ def compute_effective_routes(settings: dict[str, Any]) -> dict[str, str]:
     return routes
 
 
-def apply_settings_to_runtime(settings: dict[str, Any]) -> dict[str, Any]:
+def apply_settings_to_runtime(settings: dict[str, Any], *, honor_env: bool = True) -> dict[str, Any]:
     """Hot-reload Gateway, Threat Intel, and Content Scanner in-memory from settings."""
-    pol = build_policy_from_settings(settings)
+    pol = build_policy_from_settings(settings, honor_env=honor_env)
     routes = compute_effective_routes(settings)
 
     try:
@@ -352,7 +395,9 @@ def apply_settings_to_runtime(settings: dict[str, Any]) -> dict[str, Any]:
 
         scanner.set_policy(pol)
         sc = settings.get("scanner", {})
-        if "allow_private" in sc:
+        if honor_env and "SCANNER_ALLOW_PRIVATE" in os.environ:
+            scanner.ALLOW_PRIVATE = os.environ["SCANNER_ALLOW_PRIVATE"].strip().lower() in ("1", "true", "yes")
+        elif "allow_private" in sc:
             scanner.ALLOW_PRIVATE = bool(sc["allow_private"])
     except Exception:
         pass
