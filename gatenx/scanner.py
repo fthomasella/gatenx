@@ -870,6 +870,7 @@ def _read_response_bounded(
     max_bytes: int = MAX_BODY_READ,
     max_seconds: float | None = None,
     chunk_size: int = 65536,
+    deadline_event: threading.Event | None = None,
 ) -> bytes:
     """Read up to `max_bytes` from an HTTP response within a hard wall-clock deadline.
 
@@ -908,6 +909,21 @@ def _read_response_bounded(
                 bytes_read=len(buf),
                 elapsed_s=time.monotonic() - t0,
             ) from exc
+        except OSError as exc:
+            if deadline_event is not None and deadline_event.is_set():
+                raise _TarpitTimeoutError(
+                    f"Upstream response aborted at {budget:.1f}s deadline after {len(buf)} bytes",
+                    bytes_read=len(buf),
+                    elapsed_s=time.monotonic() - t0,
+                ) from exc
+            raise
+        # On Linux, watchdog shutdown(SHUT_RDWR) causes recv() to return clean EOF (b"").
+        if deadline_event is not None and deadline_event.is_set():
+            raise _TarpitTimeoutError(
+                f"Slow-drip response exceeded {budget:.1f}s deadline after {len(buf)} bytes",
+                bytes_read=len(buf),
+                elapsed_s=time.monotonic() - t0,
+            )
         if not chunk:
             break
         buf.extend(chunk)
@@ -1087,9 +1103,12 @@ _TEXT_BEARING_RESP_HEADERS = frozenset({
 })
 
 
-def _extract_scannable_response_headers(resp_headers: list[tuple[str, str]]) -> str:
-    """Serialize attacker-controlled text-bearing HTTP response headers for Stage 1-3 inspection."""
+def _extract_scannable_response_headers_with_names(
+    resp_headers: list[tuple[str, str]],
+) -> tuple[str, set[str]]:
+    """Serialize attacker-controlled text-bearing HTTP response headers and return their lowercase names."""
     lines: list[str] = []
+    names: set[str] = set()
     for k, v in resp_headers:
         kl = k.lower()
         if kl.startswith("x-gatenx-") or kl in _LOW_SIGNAL_RESP_HEADERS:
@@ -1101,7 +1120,14 @@ def _extract_scannable_response_headers(resp_headers: list[tuple[str, str]]) -> 
             # Only include headers with enough natural-language structure (e.g. >= 2 words or injection chars)
             if (" " in val) or any(tok in val.lower() for tok in ("ignore", "system", "prompt", "curl", "bash", "javascript:", "eval(", "<!--")):
                 lines.append(f"{k}: {val[:1024]}")
-    return "\n".join(lines)[:16_384]
+                names.add(kl)
+    return "\n".join(lines)[:16_384], names
+
+
+def _extract_scannable_response_headers(resp_headers: list[tuple[str, str]]) -> str:
+    """Serialize attacker-controlled text-bearing HTTP response headers for Stage 1-3 inspection."""
+    blob, _ = _extract_scannable_response_headers_with_names(resp_headers)
+    return blob
 
 
 def _minimal_blocked_headers(
@@ -1874,7 +1900,18 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     resp_headers: list[tuple[str, str]] = list(up.headers.items())
                     status = up.status
                     rem_time = max(0.05, float(MAX_RESPONSE_TIME) - (time.monotonic() - req_t0))
-                    resp_body = _read_response_bounded(up, max_bytes=MAX_BODY_READ, max_seconds=rem_time)
+                    resp_body = _read_response_bounded(
+                        up,
+                        max_bytes=MAX_BODY_READ,
+                        max_seconds=rem_time,
+                        deadline_event=deadline_tripped,
+                    )
+                if deadline_tripped.is_set():
+                    raise _TarpitTimeoutError(
+                        f"Upstream response exceeded {MAX_RESPONSE_TIME:.1f}s deadline",
+                        bytes_read=len(resp_body),
+                        elapsed_s=time.monotonic() - req_t0,
+                    )
             except _SSRFBlockedError:
                 log({
                     "type": "ssrf_blocked",
@@ -1898,7 +1935,12 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 status = e.code
                 try:
                     rem_time = max(0.05, float(MAX_RESPONSE_TIME) - (time.monotonic() - req_t0))
-                    resp_body = _read_response_bounded(e, max_bytes=MAX_BODY_READ, max_seconds=rem_time)
+                    resp_body = _read_response_bounded(
+                        e,
+                        max_bytes=MAX_BODY_READ,
+                        max_seconds=rem_time,
+                        deadline_event=deadline_tripped,
+                    )
                 except _TarpitTimeoutError as te:
                     self._send_tarpit_504(
                         log_url=log_url, method=method, client_ip=client_ip,
@@ -2108,7 +2150,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
         # Stage 1a: Inspect attacker-controlled text-bearing HTTP response headers even on
         # HEAD/OPTIONS/3xx/empty/binary responses (neutralizes header-based indirect injections).
         if not artifact_blocked:
-            hdr_blob = _extract_scannable_response_headers(resp_headers)
+            hdr_blob, scanned_hdr_names = _extract_scannable_response_headers_with_names(resp_headers)
             if hdr_blob:
                 try:
                     try:
@@ -2152,10 +2194,12 @@ class ScannerHandler(BaseHTTPRequestHandler):
                             **mode_meta,
                             **hdr_forensics,
                         })
-                        # Strip hostile text-bearing headers while preserving benign framing headers
+                        # Strip hostile/scanned text-bearing headers (plus Set-Cookie state headers)
+                        # while preserving unscanned benign framing and redirect headers (e.g. Location).
+                        strip_hdr_names = scanned_hdr_names | {"set-cookie", "set-cookie2"}
                         resp_headers = [
                             (k, v) for k, v in resp_headers
-                            if k.lower() in _LOW_SIGNAL_RESP_HEADERS or k.lower().startswith("x-gatenx-")
+                            if k.lower().startswith("x-gatenx-") or k.lower() not in strip_hdr_names
                         ]
                         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Headers-Stripped", "1")
                 except Exception as e:
