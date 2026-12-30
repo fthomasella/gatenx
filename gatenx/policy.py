@@ -287,6 +287,20 @@ def apply_env_overrides(policy: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             pass
 
+    max_req_hr_env = os.environ.get("GATENX_MAX_REQ_PER_HOUR", "").strip()
+    if max_req_hr_env:
+        try:
+            policy.setdefault("gateway", {})["budget_max_requests_per_hour"] = max(0, int(max_req_hr_env))
+        except ValueError:
+            pass
+
+    max_tok_hr_env = os.environ.get("GATENX_MAX_TOKENS_PER_HOUR", "").strip()
+    if max_tok_hr_env:
+        try:
+            policy.setdefault("gateway", {})["budget_max_tokens_per_hour"] = max(0, int(max_tok_hr_env))
+        except ValueError:
+            pass
+
     enforce_user_env = os.environ.get("GATENX_ENFORCE_USER", "").strip().lower()
     if enforce_user_env in ("1", "true", "yes"):
         policy.setdefault("gateway", {})["enforce_user_role"] = True

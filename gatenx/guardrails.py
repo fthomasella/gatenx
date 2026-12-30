@@ -8,7 +8,8 @@ Design invariant:
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
+import hashlib
 import json
 import re
 import threading
@@ -642,3 +643,178 @@ class RateLimiter:
                 return False, retry_after
             q.append(now)
             return True, 0
+
+
+# ── Anti-Denial-of-Wallet Budget Guard ───────────────────────────────
+
+class SessionBudgetGuard:
+    """Thread-safe bounded sliding-window request & token budget guard (Anti-Denial-of-Wallet)."""
+
+    def __init__(self, window_secs: float = 3600.0, max_buckets: int = 4096):
+        self._window = max(1.0, float(window_secs))
+        self._max_buckets = max(16, int(max_buckets))
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, deque[tuple[float, int]]] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def check_and_consume(
+        self,
+        key: str,
+        *,
+        est_tokens: int,
+        max_requests: int = 0,
+        max_tokens: int = 0,
+        now: float | None = None,
+    ) -> tuple[bool, int, str]:
+        """Return (allowed, retry_after_seconds, reason). Limits <= 0 disable each dimension."""
+        if max_requests <= 0 and max_tokens <= 0:
+            return True, 0, ""
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self._window
+        tokens = max(1, int(est_tokens))
+
+        with self._lock:
+            q = self._buckets.get(key)
+            if q is None:
+                while len(self._buckets) >= self._max_buckets:
+                    self._buckets.popitem(last=False)
+                q = deque(maxlen=4096)
+                self._buckets[key] = q
+            else:
+                self._buckets.move_to_end(key)
+
+            while q and q[0][0] <= cutoff:
+                q.popleft()
+
+            if max_requests > 0 and len(q) >= max_requests:
+                retry_after = max(1, int(self._window - (ts - q[0][0])) + 1) if q else 60
+                return False, retry_after, "max_requests_per_hour"
+
+            cur_tokens = sum(item[1] for item in q)
+            if max_tokens > 0 and (cur_tokens + tokens) > max_tokens:
+                retry_after = max(1, int(self._window - (ts - q[0][0])) + 1) if q else 60
+                return False, retry_after, "max_tokens_per_hour"
+
+            q.append((ts, tokens))
+            return True, 0, ""
+
+
+# ── MCP Tool-Surface Drift / Rug-Pull Detector ───────────────────────
+
+def extract_tool_fingerprints(body: dict[str, Any], *, max_tools: int = 256) -> dict[str, str]:
+    """Extract canonical SHA-256 fingerprints for declared tools, functions, and MCP servers."""
+    fps: dict[str, str] = {}
+    if not isinstance(body, dict):
+        return fps
+
+    def _add(name: str, obj: Any) -> None:
+        if len(fps) >= max_tools:
+            return
+        clean_name = str(name or "").strip()[:120]
+        if not clean_name:
+            return
+        try:
+            canon = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            canon = str(obj)
+        fps[clean_name] = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:32]
+
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        for idx, t in enumerate(tools[:max_tools]):
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+                _add(fn["name"], t)
+            elif isinstance(t.get("name"), str) and t["name"].strip():
+                _add(t["name"], t)
+            elif isinstance(t.get("server_label"), str) and t["server_label"].strip():
+                _add(f"mcp:{t['server_label']}", t)
+            elif isinstance(t.get("server_url"), str) and t["server_url"].strip():
+                _add(f"mcp:{t['server_url']}", t)
+            else:
+                _add(f"tool_{idx}", t)
+
+    functions = body.get("functions")
+    if isinstance(functions, list):
+        for idx, fn in enumerate(functions[:max_tools]):
+            if isinstance(fn, dict):
+                _add(str(fn.get("name") or f"function_{idx}"), fn)
+
+    mcp_servers = body.get("mcp_servers")
+    if isinstance(mcp_servers, list):
+        for idx, srv in enumerate(mcp_servers[:max_tools]):
+            if isinstance(srv, dict):
+                label = srv.get("name") or srv.get("url") or f"server_{idx}"
+                _add(f"mcp_server:{label}", srv)
+
+    return fps
+
+
+class SessionToolTracker:
+    """Bounded per-session detector for mid-session MCP tool additions & rug-pull schema mutations."""
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = 1024,
+        idle_ttl_s: float = 1800.0,
+        max_tools_per_session: int = 256,
+    ):
+        self._max_sessions = max(16, int(max_sessions))
+        self._idle_ttl_s = max(10.0, float(idle_ttl_s))
+        self._max_tools = max(8, int(max_tools_per_session))
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, tuple[float, dict[str, str]]] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
+    def check_and_update(
+        self,
+        session_key: str,
+        body: dict[str, Any],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Compare incoming tool definitions against session baseline; return drift alert if changed."""
+        if not session_key or not isinstance(body, dict):
+            return None
+        fps = extract_tool_fingerprints(body, max_tools=self._max_tools)
+        if not fps:
+            return None
+        ts = time.monotonic() if now is None else float(now)
+
+        with self._lock:
+            prev = self._sessions.get(session_key)
+            if prev is None or (ts - prev[0]) > self._idle_ttl_s:
+                while len(self._sessions) >= self._max_sessions:
+                    self._sessions.popitem(last=False)
+                self._sessions[session_key] = (ts, dict(fps))
+                self._sessions.move_to_end(session_key)
+                return None
+
+            _, baseline = prev
+            added = sorted(name for name in fps if name not in baseline)
+            mutated = sorted(name for name in fps if name in baseline and fps[name] != baseline[name])
+
+            # Merge updated fingerprints into bounded baseline so alerts fire once per real change
+            for name, digest in fps.items():
+                if name in baseline or len(baseline) < self._max_tools:
+                    baseline[name] = digest
+            self._sessions[session_key] = (ts, baseline)
+            self._sessions.move_to_end(session_key)
+
+            if not added and not mutated:
+                return None
+            return {
+                "added": added[:20],
+                "mutated": mutated[:20],
+                "total_tools": len(fps),
+                "severity": "HIGH" if mutated else "MEDIUM",
+            }

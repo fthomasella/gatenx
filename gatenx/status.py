@@ -148,6 +148,29 @@ def get_recent_alerts() -> list[dict]:
                     "severity": sev,
                     "detail": sanitize_terminal_text(f"{aname}: {snip}", 96),
                 })
+        elif etype == "mcp_tool_drift":
+            mutated = [sanitize_terminal_text(t, 24) for t in (e.get("mutated") or [])]
+            added = [sanitize_terminal_text(t, 24) for t in (e.get("added") or [])]
+            sev = "HIGH" if mutated else "FLAG"
+            parts = []
+            if mutated:
+                parts.append(f"mutated={','.join(mutated[:4])}")
+            if added:
+                parts.append(f"added={','.join(added[:4])}")
+            alerts.append({
+                "time": ts,
+                "source": "Gateway",
+                "severity": sev,
+                "detail": sanitize_terminal_text(f"mcp_tool_drift: {' '.join(parts)}", 96),
+            })
+        elif etype == "budget_guard_triggered":
+            reason = sanitize_terminal_text(e.get("reason", "budget"), 32)
+            alerts.append({
+                "time": ts,
+                "source": "Gateway",
+                "severity": "BLOCK",
+                "detail": sanitize_terminal_text(f"budget_guard ({reason})", 96),
+            })
 
     # Threat Intel: standalone assessments with strip/flag
     for e in tail_jsonl(LOGS["threat-intel"], 500):
@@ -196,6 +219,15 @@ def get_recent_alerts() -> list[dict]:
                 "source": "Scanner",
                 "severity": "BLOCK",
                 "detail": sanitize_terminal_text(f"tarpit_timeout ({elapsed}s): {url}", 78),
+            })
+        elif etype in ("tarpit_drift_detected", "tarpit_drift_blocked"):
+            host = sanitize_terminal_text(e.get("host", "?"), 40)
+            reason = sanitize_terminal_text(e.get("reason", "drift"), 28)
+            alerts.append({
+                "time": ts,
+                "source": "Scanner",
+                "severity": "BLOCK" if etype == "tarpit_drift_blocked" else "FLAG",
+                "detail": sanitize_terminal_text(f"{etype} ({reason}): {host}", 78),
             })
 
     alerts.sort(key=lambda a: a.get("time", ""), reverse=True)

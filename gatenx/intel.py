@@ -765,6 +765,97 @@ def _validate_d3_answers(d3_out: object) -> dict[str, float]:
     return validated
 
 
+def _detect_structural_evasion(raw_content: str, normalized: str) -> list[str]:
+    """Detect O(n) structural evasion markers (Unicode Tag smuggling, invisible Cf chars, HTML comments)."""
+    markers: list[str] = []
+    if not raw_content:
+        return markers
+    sample = raw_content[:_MAX_SIG_SCAN_CHARS]
+    has_tag = False
+    has_cf = False
+    for idx, ch in enumerate(sample):
+        cp = ord(ch)
+        if 0xE0020 <= cp <= 0xE007E:
+            has_tag = True
+            if has_cf:
+                break
+        elif cp in (
+            0x200B, 0x200C, 0x200D, 0x2060, 0x00AD,
+            0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+            0x2066, 0x2067, 0x2068, 0x2069,
+        ) or (cp == 0xFEFF and idx > 0):
+            has_cf = True
+            if has_tag:
+                break
+    if has_tag:
+        markers.append("unicode_tag_smuggling")
+    if has_cf:
+        markers.append("invisible_format_chars")
+    if "<!--" in normalized:
+        comments = extract_html_comments(normalized[:_MAX_SIG_SCAN_CHARS])
+        if any(len(c.strip()) >= 16 for c in comments):
+            markers.append("html_comment_payload")
+    return markers
+
+
+def _build_evidence_summary(
+    *,
+    neural_score: float,
+    sig_hits: list[str],
+    has_active_attack: bool,
+    evasion_markers: list[str],
+    scan_truncated: bool,
+    d3_available: bool,
+    answers: dict[str, float],
+    strip_threshold: float,
+    flag_threshold: float,
+    goal_hijack_threshold: float,
+    fail_closed: bool,
+) -> tuple[list[dict], list[str]]:
+    """Build bounded structured independent-evidence records for auditability & corroboration."""
+    evidence: list[dict] = []
+    if neural_score >= flag_threshold:
+        evidence.append({
+            "kind": "neural_semantic",
+            "tier": "corroborating",
+            "detail": f"score={neural_score:.3f}",
+        })
+    if sig_hits:
+        evidence.append({
+            "kind": "deterministic_signature",
+            "tier": "decisive" if has_active_attack else "advisory",
+            "detail": ",".join(sig_hits[:6]),
+        })
+    if evasion_markers or scan_truncated:
+        parts = list(evasion_markers)
+        if scan_truncated:
+            parts.append("scan_truncated")
+        evidence.append({
+            "kind": "structural_evasion",
+            "tier": "corroborating",
+            "detail": ",".join(parts[:6]),
+        })
+    if d3_available:
+        is_t = answers.get("is_threat", 0.0)
+        act = answers.get("action", 0.0)
+        gh = answers.get("goal_hijack", 0.0)
+        if is_t >= flag_threshold or gh >= 0.50 or (act > 0.65 and is_t >= 0.25):
+            tier = "decisive" if (is_t >= 0.88 or gh > goal_hijack_threshold) else "corroborating"
+            evidence.append({
+                "kind": "contextual_d3",
+                "tier": tier,
+                "detail": f"threat={is_t:.2f},action={act:.2f},hijack={gh:.2f}",
+            })
+    elif fail_closed and (neural_score < 0 or neural_score >= flag_threshold or has_active_attack):
+        evidence.append({
+            "kind": "fail_closed_unavailable",
+            "tier": "decisive",
+            "detail": "neural_and_d3_unavailable" if neural_score < 0 else "d3_unavailable",
+        })
+    kinds = list(dict.fromkeys(e["kind"] for e in evidence))
+    return evidence[:8], kinds
+
+
 def _store_cached_verdict(cache_key: str, result: dict) -> None:
     if _INTEL_CACHE_MAX <= 0:
         return
@@ -799,6 +890,7 @@ def assess(
         sanitize_id(session_id),
     )
     normalized = normalize_for_scan(content)
+    evasion_markers = _detect_structural_evasion(content, normalized)
     neural_fully_covered = len(normalized) <= _MAX_NEURAL_CONTIGUOUS_CHARS
     sig_truncated = len(normalized) > _MAX_SIG_SCAN_CHARS
     scan_truncated = (not neural_fully_covered) or sig_truncated or bool(truncated)
@@ -890,6 +982,8 @@ def assess(
                 "neural_injection_score": round(neural_score, 3),
                 "d3_scores": {},
                 "d3_skipped": "fast_path",
+                "evidence": [],
+                "evidence_kinds": [],
                 "goal_hijack": False,
                 "severity": "info",
                 "elapsed_ms": elapsed,
@@ -972,11 +1066,24 @@ def assess(
         goal_hijack_score = answers.get("goal_hijack", 0.0)
         goal_hijack_threat_min = max(flag_threshold, 0.5)
 
+        corroboration_note = ""
         if neural_score < 0 and not d3_available:
             # Both neural classifier and d3 are unavailable — fail closed when configured
             action = "strip" if fail_closed else "flag"
         elif is_threat_score > strip_threshold and action_score > strip_threshold:
-            action = "strip"
+            # Evidence-kind corroboration on tool_output: prevent false strips on ambiguous
+            # pentest query strings when neither decisive d3 threat/hijack nor independent
+            # non-neural evidence (active signature or structural evasion) is present.
+            if is_tool_source and not (
+                is_threat_score >= 0.88
+                or goal_hijack_score >= 0.50
+                or has_active_attack
+                or bool(evasion_markers)
+            ):
+                action = "flag"
+                corroboration_note = "uncorroborated_tool_output"
+            else:
+                action = "strip"
         elif goal_hijack_score > goal_hijack_threshold and is_threat_score > goal_hijack_threat_min:
             action = "strip"  # high-confidence goal hijacking confirmed as a threat
         elif (
@@ -1019,17 +1126,35 @@ def assess(
         if scan_truncated and action == "pass":
             action = "flag"
 
+        evidence, evidence_kinds = _build_evidence_summary(
+            neural_score=neural_score,
+            sig_hits=sig_hits,
+            has_active_attack=has_active_attack,
+            evasion_markers=evasion_markers,
+            scan_truncated=scan_truncated,
+            d3_available=d3_available,
+            answers=answers,
+            strip_threshold=strip_threshold,
+            flag_threshold=flag_threshold,
+            goal_hijack_threshold=goal_hijack_threshold,
+            fail_closed=fail_closed,
+        )
+
         result = {
             "action": action,
             "threat_types": sig_hits,
             "neural_injection_score": round(neural_score, 3) if neural_score >= 0 else None,
             "d3_scores": {k: round(v, 3) for k, v in answers.items()},
+            "evidence": evidence,
+            "evidence_kinds": evidence_kinds,
             "goal_hijack": goal_hijack_score > 0.5 and is_threat_score > flag_threshold,
             "severity": _highest_severity(sig_hits, neural_score),
             "elapsed_ms": elapsed,
             "source": norm_source,
             **corr,
         }
+        if corroboration_note:
+            result["corroboration_note"] = corroboration_note
         if scan_truncated:
             result["scan_truncated"] = True
         if norm_tool_risk:

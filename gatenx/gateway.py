@@ -70,7 +70,14 @@ from gatenx.config import (
     sanitize_id,
     sanitize_surrogates,
 )
-from gatenx.guardrails import RateLimiter, ResponseAuditor, redact_body_in_place, redact_text
+from gatenx.guardrails import (
+    RateLimiter,
+    ResponseAuditor,
+    SessionBudgetGuard,
+    SessionToolTracker,
+    redact_body_in_place,
+    redact_text,
+)
 from gatenx.policy import load_policy
 
 HOME = ROOT_DIR
@@ -268,6 +275,9 @@ _MODELS_CACHE_TTL = float(os.environ.get("GATENX_MODELS_CACHE_TTL", "15.0"))
 _models_cache: tuple[float, tuple[str, ...], list] = (0.0, (), [])
 _RATE_LIMITER = RateLimiter()
 _IP_RATE_LIMITER = RateLimiter()
+_SESSION_BUDGET_GUARD = SessionBudgetGuard(window_secs=3600.0, max_buckets=4096)
+_IP_BUDGET_GUARD = SessionBudgetGuard(window_secs=3600.0, max_buckets=4096)
+_TOOL_TRACKER = SessionToolTracker(max_sessions=1024, idle_ttl_s=1800.0, max_tools_per_session=256)
 
 _MAX_SEGMENT_SCAN_CHARS = 512_000
 _MAX_TOOL_DEFS = max(8, int(os.environ.get("GATENX_MAX_TOOL_DEFS", "128")))
@@ -680,18 +690,26 @@ def enforce_segment_strips(
     *,
     segments: list[dict] | None = None,
     meta: dict | None = None,
+    mutated_tool_names: set[str] | None = None,
 ) -> int:
     """In `enforce` mode, replace untrusted tool outputs, poisoned tool definitions,
-    and (when `enforce_user_role` is enabled for external-facing apps) stripped user prompts."""
+    mid-session rug-pulled tool definitions, and (when `enforce_user_role` is enabled) user prompts."""
     allow_user = bool(POLICY.get("gateway", {}).get("enforce_user_role", False))
     allow_remote_doc_urls = bool(POLICY.get("gateway", {}).get("allow_remote_document_urls", False))
     seg_by_ref = {s.get("ref"): s for s in (segments or []) if s.get("ref")}
+    mutated_set = mutated_tool_names or set()
     stripped = 0
     stripped_refs: set[tuple] = set()
     for ref, verdict in per_ref:
-        if verdict.get("action") != "strip" or not ref:
+        if not ref:
             continue
         seg = seg_by_ref.get(ref) or {}
+        act = verdict.get("action")
+        is_mutated_tool = bool(
+            mutated_set and seg.get("is_tool_def") and seg.get("tool_name") in mutated_set
+        )
+        if act != "strip" and not (is_mutated_tool and act == "flag"):
+            continue
         raw_content = seg.get("content") or ""
         if neutralize_tool_segment(body, ref, verdict, allow_user=allow_user):
             stripped += 1
@@ -1080,6 +1098,53 @@ class GW(BaseHTTPRequestHandler):
             self._send_json(408, {"error": {"message": "gatenx: request body read timed out"}})
             return
 
+        # Optional Anti-Denial-of-Wallet budget guard (sliding 1-hour window per IP & per session/agent)
+        max_req_hr = int(gw_cfg.get("budget_max_requests_per_hour", 0))
+        max_tok_hr = int(gw_cfg.get("budget_max_tokens_per_hour", 0))
+        if (max_req_hr > 0 or max_tok_hr > 0) and method in ("POST", "PUT", "PATCH", "DELETE"):
+            est_tokens = max(1, len(raw) // 4)
+            has_identity = bool(session_id or agent_id)
+            ip_req_cap = (max_req_hr * 4) if (max_req_hr > 0 and has_identity) else max_req_hr
+            ip_tok_cap = (max_tok_hr * 4) if (max_tok_hr > 0 and has_identity) else max_tok_hr
+            ok_ip, retry_ip, reason_ip = _IP_BUDGET_GUARD.check_and_consume(
+                f"ip:{client_ip}",
+                est_tokens=est_tokens,
+                max_requests=ip_req_cap,
+                max_tokens=ip_tok_cap,
+            )
+            ok_sess, retry_sess, reason_sess = (True, 0, "")
+            if ok_ip and has_identity:
+                sess_bucket = f"{client_ip}:{session_id or agent_id}"
+                ok_sess, retry_sess, reason_sess = _SESSION_BUDGET_GUARD.check_and_consume(
+                    sess_bucket,
+                    est_tokens=est_tokens,
+                    max_requests=max_req_hr,
+                    max_tokens=max_tok_hr,
+                )
+            if not ok_ip or not ok_sess:
+                retry_after = max(retry_ip, retry_sess, 1)
+                reason = reason_ip or reason_sess or "budget_exceeded"
+                log({
+                    "type": "budget_guard_triggered",
+                    "client": client_ip,
+                    "path": safe_log_path,
+                    "reason": reason,
+                    "est_tokens": est_tokens,
+                    "max_requests_per_hour": max_req_hr,
+                    "max_tokens_per_hour": max_tok_hr,
+                    **corr,
+                })
+                body_err = json.dumps({"error": {"message": f"gatenx: budget limit exceeded ({reason})"}}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-GateNx-Budget-Exceeded", "1")
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("X-GateNx-Request-Id", request_id)
+                self.send_header("Content-Length", str(len(body_err)))
+                self.end_headers()
+                self.wfile.write(body_err)
+                return
+
         fwd_headers = {
             k: v for k, v in self.headers.items()
             if k.lower() not in (
@@ -1099,6 +1164,7 @@ class GW(BaseHTTPRequestHandler):
                     del fwd_headers[hk]
         modified = False
         hits = []
+        tool_drift_hdr = ""
         model_name = "?"
         upstream = DEFAULT_ROUTES["default"]
         assess_mode = str(gw_cfg.get("assessment_mode", "enforce")).strip().lower()
@@ -1199,6 +1265,23 @@ class GW(BaseHTTPRequestHandler):
                 )
                 return
 
+            # Detect mid-session MCP tool additions and rug-pull schema mutations BEFORE rewriting
+            tool_session_key = f"{client_ip}:{session_id or agent_id or 'default'}:{protocol}"
+            tool_drift = _TOOL_TRACKER.check_and_update(tool_session_key, body)
+            mutated_tool_names: set[str] = set()
+            if tool_drift is not None:
+                mutated_tool_names = set(tool_drift.get("mutated") or [])
+                tool_drift_hdr = "mutated" if mutated_tool_names else "added"
+                log({
+                    "type": "mcp_tool_drift",
+                    "client_ip": client_ip,
+                    "model": model_name,
+                    "protocol": protocol,
+                    "path": safe_log_path,
+                    **tool_drift,
+                    **corr,
+                })
+
             # 1. Regex audit + echo detection (fast, always synchronous)
             hits = scan_segments(segments)
 
@@ -1213,7 +1296,13 @@ class GW(BaseHTTPRequestHandler):
             }
             if assess_mode == "enforce":
                 assessment, per_ref = assess_segments(segments, meta=corr)
-                enforced = enforce_segment_strips(body, per_ref, segments=segments, meta=req_meta)
+                enforced = enforce_segment_strips(
+                    body,
+                    per_ref,
+                    segments=segments,
+                    meta=req_meta,
+                    mutated_tool_names=mutated_tool_names,
+                )
                 _log_assessment(assessment, enforced=enforced, protocol=protocol, meta=corr)
             elif assess_mode == "sync_audit":
                 assessment, _ = assess_segments(segments, meta=corr)
@@ -1364,6 +1453,8 @@ class GW(BaseHTTPRequestHandler):
                     if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "x-gatenx-request-id"):
                         self.send_header(k, v)
                 self.send_header("X-GateNx-Request-Id", request_id)
+                if tool_drift_hdr:
+                    self.send_header("X-GateNx-Tool-Drift", tool_drift_hdr)
                 self.end_headers()  # headers flushed BEFORE any body byte
 
                 auditor = (

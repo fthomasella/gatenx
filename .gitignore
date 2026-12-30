@@ -34,3 +34,7 @@ Thumbs.db
 .idea/
 *.swp
 HANDOFF.md
+
+# Local-only private security audit reports (never commit)
+security/
+images/security/

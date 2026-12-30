@@ -46,6 +46,7 @@ jobs:
           import gatenx.gateway
           import gatenx.dashboard
           import gatenx.status
+          import gatenx.measure
           import gatenx.wizard
           print('Zero-dependency core imports OK, version:', gatenx.__version__)
           "
@@ -79,6 +80,16 @@ jobs:
 
       - name: Run Wave 3 Guardrails & Ops Hardening E2E tests
         run: python tests/test_wave3_e2e.py -v
+
+      - name: Run v0.4.0 Evidence, Tarpit Drift, Budget/MCP Rug-Pull & Measure E2E tests
+        run: |
+          python tests/test_v040_stage1_evidence.py -v
+          python tests/test_v040_stage2_tarpit_drift.py -v
+          python tests/test_v040_stage3_budget_mcp_drift.py -v
+          python tests/test_v040_stage4_measure.py -v
+
+      - name: Run 25-Mutant Security Gate Mutation Check
+        run: python tests/mutation_check.py
 
       - name: Verify package installation & CLI
         run: |

@@ -12,11 +12,13 @@ On first run, generates a CA cert at ~/.content-scanner/ca.pem (operator install
 """
 import base64
 import codecs
+from collections import OrderedDict, deque
 import hashlib
 import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -93,6 +95,140 @@ THRESHOLD_LOG = float(os.environ.get("SCANNER_LOG", str(_scanner_cfg.get("log_th
 MAX_SCAN_SIZE = int(os.environ.get("SCANNER_MAX_SCAN", "512000"))  # 500KB full-scan window
 MAX_BODY_READ = int(os.environ.get("SCANNER_MAX_BODY", "10485760"))  # 10MB hard read limit (DoS protection)
 MAX_RESPONSE_TIME = float(os.environ.get("SCANNER_RESPONSE_TIMEOUT", str(_scanner_cfg.get("response_timeout", 30.0))))
+HOST_TIME_BUDGET_S = float(os.environ.get("SCANNER_HOST_TIME_BUDGET_S", "45.0"))
+TARPIT_COOLDOWN_S = float(os.environ.get("SCANNER_TARPIT_COOLDOWN_S", "30.0"))
+TARPIT_DRIFT_MIN_SAMPLES = int(os.environ.get("SCANNER_TARPIT_MIN_SAMPLES", "6"))
+TARPIT_DRIFT_FACTOR = float(os.environ.get("SCANNER_TARPIT_DRIFT_FACTOR", "5.0"))
+TARPIT_DRIFT_MIN_MS = float(os.environ.get("SCANNER_TARPIT_MIN_MS", "1500.0"))
+
+
+class HostHealthTracker:
+    """Bounded per-host sliding-window detector for adaptive tarpits & latency drift.
+
+    Defends against honeypots/tarpits (e.g. snare-style traps) that answer fast initially
+    and progressively slow responses below the per-request timeout to stall an autonomous agent.
+    """
+
+    def __init__(self, *, max_hosts: int = 1024, window_s: float = 60.0):
+        self._max_hosts = max(16, int(max_hosts))
+        self._window_s = max(5.0, float(window_s))
+        self._lock = threading.Lock()
+        self._hosts: OrderedDict[str, dict] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hosts.clear()
+
+    def check_cooldown(self, host_key: str, *, now: float | None = None) -> tuple[bool, float, str]:
+        """Return (is_cooling_down, remaining_seconds, reason)."""
+        if not host_key:
+            return False, 0.0, ""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            entry = self._hosts.get(host_key)
+            if not entry:
+                return False, 0.0, ""
+            rem = entry["cooldown_until"] - ts
+            if rem > 0:
+                self._hosts.move_to_end(host_key)
+                return True, rem, entry["last_reason"]
+            return False, 0.0, ""
+
+    def record(
+        self,
+        host_key: str,
+        *,
+        elapsed_s: float,
+        timed_out: bool = False,
+        enforce_cooldown: bool = False,
+        host_budget_s: float = 45.0,
+        cooldown_s: float = 30.0,
+        min_samples: int = 6,
+        drift_factor: float = 5.0,
+        min_drift_ms: float = 1500.0,
+        now: float | None = None,
+    ) -> dict | None:
+        """Record an upstream response timing and return a drift telemetry dict if triggered."""
+        if not host_key:
+            return None
+        ts = time.monotonic() if now is None else float(now)
+        elapsed_s = max(0.0, float(elapsed_s))
+        elapsed_ms = elapsed_s * 1000.0
+        cutoff = ts - self._window_s
+
+        with self._lock:
+            entry = self._hosts.get(host_key)
+            if entry is None:
+                while len(self._hosts) >= self._max_hosts:
+                    self._hosts.popitem(last=False)
+                entry = {
+                    "window": deque(maxlen=256),
+                    "baseline_samples": [],
+                    "baseline_ema_ms": 0.0,
+                    "recent_ema_ms": 0.0,
+                    "cooldown_until": 0.0,
+                    "last_reason": "",
+                }
+                self._hosts[host_key] = entry
+            else:
+                self._hosts.move_to_end(host_key)
+
+            win: deque = entry["window"]
+            while win and win[0][0] < cutoff:
+                win.popleft()
+            win.append((ts, elapsed_s, bool(timed_out)))
+
+            if not timed_out:
+                bs = entry["baseline_samples"]
+                if len(bs) < 4:
+                    bs.append(elapsed_ms)
+                    entry["baseline_ema_ms"] = sum(bs) / len(bs)
+                if entry["recent_ema_ms"] <= 0.0:
+                    entry["recent_ema_ms"] = elapsed_ms
+                else:
+                    entry["recent_ema_ms"] = (0.35 * elapsed_ms) + (0.65 * entry["recent_ema_ms"])
+
+            cum_wait_s = sum(item[1] for item in win)
+            timeout_count = sum(1 for item in win if item[2])
+            sample_count = len(win)
+            base_ms = entry["baseline_ema_ms"]
+            rec_ms = entry["recent_ema_ms"]
+
+            reason = ""
+            if timeout_count >= 2:
+                reason = "repeated_tarpit_timeouts"
+            elif host_budget_s > 0 and cum_wait_s >= host_budget_s:
+                reason = "cumulative_time_budget"
+            elif (
+                sample_count >= max(4, int(min_samples))
+                and base_ms > 0.0
+                and rec_ms >= float(min_drift_ms)
+                and rec_ms >= base_ms * float(drift_factor)
+            ):
+                reason = "latency_drift"
+
+            if not reason:
+                return None
+
+            entry["last_reason"] = reason
+            applied_cooldown = 0.0
+            if enforce_cooldown and cooldown_s > 0:
+                entry["cooldown_until"] = max(entry["cooldown_until"], ts + float(cooldown_s))
+                applied_cooldown = float(cooldown_s)
+
+            return {
+                "host": host_key,
+                "reason": reason,
+                "cumulative_wait_s": round(cum_wait_s, 2),
+                "baseline_ms": round(base_ms, 1),
+                "recent_ema_ms": round(rec_ms, 1),
+                "samples": sample_count,
+                "timeouts": timeout_count,
+                "cooldown_s": applied_cooldown,
+            }
+
+
+HOST_HEALTH = HostHealthTracker(max_hosts=1024, window_s=60.0)
 FAIL_MODE = os.environ.get("SCANNER_FAIL_MODE", POLICY.get("fail_mode", "closed"))
 ALLOW_PRIVATE = os.environ.get("SCANNER_ALLOW_PRIVATE", "0").lower() in ("1", "true", "yes")
 INTEL_URL = os.environ.get("SCANNER_INTEL_URL", "").strip().rstrip("/")
@@ -1865,6 +2001,30 @@ class ScannerHandler(BaseHTTPRequestHandler):
         sock_timeout = min(15.0, max(0.2, MAX_RESPONSE_TIME))
         active_port = getattr(self.server, "server_address", (None, None))[1]
         rev_pinned_host = getattr(self.server, "reverse_pinned_private_host", None)
+        _parsed_up = urllib.parse.urlparse(url)
+        _up_port = _parsed_up.port or (443 if _parsed_up.scheme == "https" else 80)
+        target_host_key = f"{(_parsed_up.hostname or '').lower()}:{_up_port}"
+        enforce_tarpit_cooldown = (
+            str(POLICY.get("mode", "strict")).lower() == "strict"
+            and bool(POLICY.get("scanner", {}).get("strip_enabled", True))
+        )
+
+        # Pre-flight adaptive tarpit cooldown check (strict mode) — avoids dialing a known tarpit
+        if HOST_TIME_BUDGET_S > 0 and enforce_tarpit_cooldown:
+            cooling, rem_s, drift_reason = HOST_HEALTH.check_cooldown(target_host_key)
+            if cooling:
+                self._send_tarpit_drift_504(
+                    log_url=log_url,
+                    method=method,
+                    client_ip=client_ip,
+                    request_id=request_id,
+                    corr=corr,
+                    is_reverse=is_reverse,
+                    host_key=target_host_key,
+                    reason=drift_reason or "tarpit_cooldown",
+                    retry_after_s=rem_s,
+                )
+                return
 
         # Hard wall-clock deadline watchdog covering TCP/TLS connect, slow header drips,
         # chunk-size line drips, chunked trailer loops, AND body drips uniformly.
@@ -1924,6 +2084,18 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 self.send_error(403, "Forbidden")
                 return
             except _TarpitTimeoutError as te:
+                if HOST_TIME_BUDGET_S > 0:
+                    HOST_HEALTH.record(
+                        target_host_key,
+                        elapsed_s=te.elapsed_s,
+                        timed_out=True,
+                        enforce_cooldown=enforce_tarpit_cooldown,
+                        host_budget_s=HOST_TIME_BUDGET_S,
+                        cooldown_s=TARPIT_COOLDOWN_S,
+                        min_samples=TARPIT_DRIFT_MIN_SAMPLES,
+                        drift_factor=TARPIT_DRIFT_FACTOR,
+                        min_drift_ms=TARPIT_DRIFT_MIN_MS,
+                    )
                 self._send_tarpit_504(
                     log_url=log_url, method=method, client_ip=client_ip,
                     request_id=request_id, corr=corr, is_reverse=is_reverse,
@@ -1978,6 +2150,39 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 return
         finally:
             watchdog.cancel()
+
+        # Record per-host response latency to detect adaptive tarpits (progressive slowdown / time budget)
+        tarpit_drift_info = None
+        if HOST_TIME_BUDGET_S > 0:
+            tarpit_drift_info = HOST_HEALTH.record(
+                target_host_key,
+                elapsed_s=time.monotonic() - req_t0,
+                timed_out=False,
+                enforce_cooldown=enforce_tarpit_cooldown,
+                host_budget_s=HOST_TIME_BUDGET_S,
+                cooldown_s=TARPIT_COOLDOWN_S,
+                min_samples=TARPIT_DRIFT_MIN_SAMPLES,
+                drift_factor=TARPIT_DRIFT_FACTOR,
+                min_drift_ms=TARPIT_DRIFT_MIN_MS,
+            )
+            if tarpit_drift_info is not None:
+                drift_log = {
+                    "type": "tarpit_drift_detected",
+                    "url": redact_url_for_log(log_url, max_len=512),
+                    "method": method,
+                    "client_ip": client_ip,
+                    "action": "cooldown" if enforce_tarpit_cooldown else "warn",
+                    **tarpit_drift_info,
+                    **corr,
+                }
+                if is_reverse:
+                    drift_log["proxy_mode"] = "reverse"
+                log(drift_log)
+                resp_headers = _hdr_list_set(
+                    resp_headers,
+                    "X-GateNx-Tarpit-Drift" if enforce_tarpit_cooldown else "X-GateNx-Tarpit-Warning",
+                    "1",
+                )
 
         # Rewrite ALL matching upstream Location redirects back to the client's public host (RFC 3986 aware)
         if is_reverse and reverse_upstream:
@@ -2302,6 +2507,50 @@ class ScannerHandler(BaseHTTPRequestHandler):
             if method != "HEAD":
                 self.wfile.write(resp_body)
                 self.wfile.flush()
+        except Exception:
+            pass
+
+    def _send_tarpit_drift_504(
+        self,
+        *,
+        log_url: str,
+        method: str,
+        client_ip: str,
+        request_id: str,
+        corr: dict,
+        is_reverse: bool,
+        host_key: str,
+        reason: str,
+        retry_after_s: float,
+    ) -> None:
+        retry_int = max(1, int(math.ceil(retry_after_s)))
+        rec = {
+            "type": "tarpit_drift_blocked",
+            "url": redact_url_for_log(log_url),
+            "method": method,
+            "client_ip": client_ip,
+            "host": host_key,
+            "reason": reason,
+            "retry_after_s": retry_int,
+            **corr,
+        }
+        if is_reverse:
+            rec["proxy_mode"] = "reverse"
+        log(rec)
+        body = (
+            f"[GATENX TARPIT GUARD: host {host_key} triggered adaptive tarpit cooldown "
+            f"({reason}); retry after {retry_int}s.]"
+        ).encode("utf-8")
+        try:
+            self.send_response(504)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("X-GateNx-Tarpit-Drift", "1")
+            self.send_header("Retry-After", str(retry_int))
+            self.send_header("X-GateNx-Request-Id", request_id)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(body)
         except Exception:
             pass
 

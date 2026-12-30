@@ -172,6 +172,7 @@ COMMANDS:
   gatenx run --print-env                Print ready-to-paste shell export vars
   gatenx trust-ca [--renew]             Generate/trust RFC 5280 HTTPS CA + combined ca-bundle.pem
   gatenx untrust-ca [--delete-files]    Revoke GateNx HTTPS CA from OS trust store (optionally delete local CA files)
+  gatenx measure [logs...] [--json]     Replay JSONL logs offline to calibrate strict vs balanced noise
   gatenx --status                       Open live terminal status monitor
 
 EXAMPLES:
@@ -232,6 +233,10 @@ def main(argv: list[str] | None = None) -> int:
             from gatenx.wizard import cli_untrust_ca
 
             return cli_untrust_ca(raw_argv[1:])
+        if head == "measure":
+            from gatenx.measure import cli_measure
+
+            return cli_measure(raw_argv[1:])
         if head == "setup":
             from gatenx.wizard import run_setup_wizard
 
