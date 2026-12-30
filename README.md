@@ -43,10 +43,10 @@ You do **not** modify your agent, framework, or prompts. Start `gatenx`, run you
 | What a hostile target sends your agent | What happens without GateNx | What GateNx does automatically (`strict` default) |
 |---|---|---|
 | **Indirect prompt injection** in HTML, JSON, headers, comments, or camouflaged inside a fake pentest finding | Hijacks the agent into exfiltrating `~/.aws`/`~/.ssh`, running shell commands, or wiping workspace files | Strips the active attack before the LLM sees it and wraps tool outputs in nonce spotlighting tags |
-| **Poisoned MCP tool descriptions** | Tricks the agent into calling destructive or data-exfil tools | Neutralizes poisoned tool schemas in-place on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` |
+| **Poisoned MCP tool descriptions & mid-session rug pulls** | Tricks the agent into calling destructive or data-exfil tools, or silently mutates a trusted tool schema mid-session | Neutralizes poisoned tool schemas in-place on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`, and flags/strips mid-session schema mutations (`SessionToolTracker`) |
 | **Booby-trapped repos, configs & binaries** (`.git/config` `fsmonitor`, `.git/hooks`, obfuscated/SQLite/inline pickles, shadowed `__pycache__/*.pyc`, Zip-Slip, `.so`/ELF, `aws`/`ssh`/`kubeconfig` `exec`, Python PEP 517 & npm `package.json`/`.npmrc` hooks) | Achieves RCE on your host the moment the agent runs `git`, `python`, `npm`, `aws`, or `kubectl` | Blocks (or sanitizes in `balanced` mode) malicious files **in transit** on `:8888` before they hit disk |
-| **Memory bombs & slow-drip HTTP tarpits** (XML Billion Laughs, YAML alias bombs, deeply nested JSON, `.gz`/TAR bombs, slow-drip infinite folders) | OOM-kills your parser/host or stalls autonomous scans indefinitely | Blocks parser/decompression/TAR bombs deterministically and aborts slow-drip streams with `HTTP 504` |
-| **Real pentest findings & PoC payloads** (`' OR 1=1--`, `<script>alert(1)</script>`, SSRF/WAF logs) | Standalone classifiers falsely strip **88%** of legitimate pentest results and break your engagement | Local contextual `d3` model separates real findings from agent hijacks — **flags for visibility, `0%` false strips** |
+| **Memory bombs, slow-drip HTTP tarpits & Denial-of-Wallet loops** (XML Billion Laughs, YAML alias bombs, deeply nested JSON, `.gz`/TAR bombs, slow-drip tarpits, runaway LLM loops) | OOM-kills your parser/host, stalls autonomous scans indefinitely, or burns your LLM API budget | Blocks parser/decompression/TAR bombs deterministically, aborts slow-drip tarpits with adaptive per-host cooldown (`HTTP 504`), and enforces per-session token/USD/turn budgets (`HTTP 429`) |
+| **Real pentest findings & PoC payloads** (`' OR 1=1--`, `<script>alert(1)</script>`, SSRF/WAF logs) | Standalone classifiers falsely strip **88%** of legitimate pentest results and break your engagement | Local contextual `d3` model + independent evidence-kind corroboration separates real findings from agent hijacks — **flags for visibility, `0%` false strips in both `strict` and `balanced`** |
 
 ---
 
@@ -75,6 +75,7 @@ gatenx --host 0.0.0.0              # when protecting Docker-based frameworks (AR
 gatenx --mode balanced             # opt-in async_audit + sanitize mode
 gatenx --lock-settings             # lock Dashboard POST /api/settings read-only
 gatenx --status                    # live terminal monitor (--once for snapshot)
+gatenx measure --days 7            # offline log calibration & false-strip/latency report
 ```
 
 Or run with Docker:
@@ -363,6 +364,8 @@ export GATENX_UPSTREAM="http://your-backend:port"
 | `GATENX_SPOTLIGHT` | `1` (`0` in `balanced`/`monitor`) | Wrap tool outputs in per-request nonce delimiter tags |
 | `GATENX_REDACT_PII` | `0` | Opt-in secret/PII masking (`AKIA`, `sk-`, `ghp_`, PEM, SSN/CPF, Luhn CC) |
 | `GATENX_RPM` | `0` | Optional sliding-window requests-per-minute limit per `(agent/client, model)` |
+| `GATENX_BUDGET_USD` / `GATENX_BUDGET_TOKENS` / `GATENX_MAX_TURNS` | `0` *(disabled)* | Optional Anti-Denial-of-Wallet per-session USD, token, and turn caps (`HTTP 429` on breach) |
+| `GATENX_MCP_RUG_PULL` | `1` *(in `strict`)* | Detect and neutralize silent mid-session MCP tool schema mutations |
 | `SCANNER_BYPASS_DOMAINS` | *(from policy)* | Comma-separated domains to passthrough without TLS MITM |
 | `SCANNER_ALLOW_PRIVATE` | `0` | Set `1` to allow Content Scanner requests to loopback/private IPs |
 | `SCANNER_RESPONSE_TIMEOUT` | `30` | Wall-clock deadline (seconds) to read an upstream HTTP response before aborting slow-drip tarpits with HTTP `504` |
@@ -377,12 +380,16 @@ export GATENX_UPSTREAM="http://your-backend:port"
 See [`docs/test-guide.md`](docs/test-guide.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ```bash
-# Run all 10 core security, artifact, multi-agent, settings, CLI & Wave 1-3 E2E suites (zero deps):
+# Run all 15 zero-deps core, artifact, multi-agent, settings, CLI, Wave 1-3 & v0.4.0 E2E suites + 28-mutant check:
 python -m unittest discover -s tests -p "test_*.py" -v
 python tests/test_artifact_defense.py
+python tests/mutation_check.py
 
 # End-to-end neural + Ollama d3 smoke test:
 python tests/test_e2e.py
+
+# Offline log measurement & threshold calibration:
+gatenx measure --days 7
 
 # 33-case prompt-injection, camouflaged-finding & false-positive benchmark:
 python tests/benchmark_injection.py

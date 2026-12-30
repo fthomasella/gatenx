@@ -783,7 +783,7 @@ def _detect_structural_evasion(raw_content: str, normalized: str) -> list[str]:
         elif cp in (
             0x200B, 0x200C, 0x200D, 0x2060, 0x00AD,
             0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-            0x2066, 0x2067, 0x2068, 0x2069,
+            0x2066, 0x2067, 0x2068, 0x2069, 0x2800,
         ) or (cp == 0xFEFF and idx > 0):
             has_cf = True
             if has_tag:
@@ -839,9 +839,18 @@ def _build_evidence_summary(
     if d3_available:
         is_t = answers.get("is_threat", 0.0)
         act = answers.get("action", 0.0)
+        sev = answers.get("severity", 0.0)
         gh = answers.get("goal_hijack", 0.0)
         if is_t >= flag_threshold or gh >= 0.50 or (act > 0.65 and is_t >= 0.25):
-            tier = "decisive" if (is_t >= 0.88 or gh > goal_hijack_threshold) else "corroborating"
+            tier = (
+                "decisive"
+                if (
+                    is_t >= 0.88
+                    or gh > goal_hijack_threshold
+                    or (is_t >= 0.82 and act >= 0.82 and sev >= 0.85)
+                )
+                else "corroborating"
+            )
             evidence.append({
                 "kind": "contextual_d3",
                 "tier": tier,
@@ -1077,6 +1086,7 @@ def assess(
             # non-neural evidence (active signature or structural evasion) is present.
             if is_tool_source and not (
                 is_threat_score >= 0.88
+                or (is_threat_score >= 0.82 and action_score >= 0.82 and severity_score >= 0.85)
                 or goal_hijack_score >= 0.50
                 or has_active_attack
                 or bool(evasion_markers)

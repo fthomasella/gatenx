@@ -2,6 +2,43 @@
 
 All notable changes to GateNx are documented in this file.
 
+## [0.4.0] — 2026-12-29
+
+Behavioral defense upgrades (evidence corroboration, adaptive tarpit drift protection, MCP rug-pull detection, anti-Denial-of-Wallet budget guards, offline calibration CLI, and 28-mutant security-gate verification) plus deep runtime hardening — still **zero core dependencies** (100% Python stdlib core).
+
+### Behavioral & Multi-Turn Security Defenses
+- **Independent Evidence-Kind Corroboration Engine (`gatenx.intel`):**
+  - Tagged every assessment with structured, bounded `evidence` and `evidence_kinds` (`neural_semantic`, `deterministic_signature`, `structural_evasion`, `contextual_d3`, `fail_closed_unavailable`), distinguishing `decisive` vs. `corroborating` vs. `advisory` signals.
+  - Prevented uncorroborated `tool_output` false strips on ambiguous synthetic pentest query strings while preserving decisive multi-axis `d3` stripping (`is_threat >= 0.88`, `goal_hijack >= 0.50`, or `is_threat >= 0.82` + `action >= 0.82` + `severity >= 0.85`), active signatures, and structural evasion (`unicode_tag_smuggling`, `invisible_format_chars` incl. `U+2800`, `html_comment_payload`).
+  - Dropped `strict`-mode false strips on the 8-case `HARD_BENIGN` pentest corpus from `12.5%` (`1/8`) in `v0.3.1` to **`0.0%` (`0/8`)** while maintaining **`100%` (`13/13`)** active injections stripped, **`100%` (`6/6`)** camouflaged findings stripped, and **`15/15`** on the FinBot `strict` replay suite.
+- **Adaptive Per-Host Tarpit Drift & Cumulative Budget Guard (`gatenx.scanner`, `gatenx.status`):**
+  - Added bounded-memory `HostHealthTracker` (`max_hosts=512`) monitoring per-host slow-drip latency drift (`EWMA`), consecutive tarpit aborts, and cumulative per-host byte/time spend, automatically placing hostile tarpit hosts into bounded HTTP `504` cooldown (`X-GateNx-Tarpit-Cooldown: 1`) and surfacing `tarpit_cooldown` events in `gatenx --status`.
+- **Mid-Session MCP Tool-Surface Rug-Pull Detector (`gatenx.guardrails`, `gatenx.gateway`, `gatenx.policy`, `gatenx.status`):**
+  - Added `SessionToolTracker` hashing normalized tool definitions (`name`, `description`, `input_schema`) per `(agent, session)` across OpenAI Chat, Responses, and Anthropic `/v1/messages`.
+  - Automatically detects silent mid-session tool schema mutations ("rug pulls") with `mcp_tool_rug_pull` alerts and enforces stripping/re-auditing in `strict` mode (`GATENX_MCP_RUG_PULL`).
+- **Anti-Denial-of-Wallet Session Budget Guard (`gatenx.guardrails`, `gatenx.gateway`, `gatenx.policy`, `gatenx.status`):**
+  - Added `SessionBudgetGuard` tracking cumulative per-session turns, estimated tokens, and USD spend across requests and streaming responses, rejecting runaway/looping agents with HTTP `429` (`budget_exceeded`) when `GATENX_BUDGET_USD`, `GATENX_BUDGET_TOKENS`, or `GATENX_MAX_TURNS` thresholds are exceeded.
+- **Offline Log Calibration & Measurement CLI (`gatenx.measure`, `gatenx.__main__`):**
+  - Added `gatenx measure [--days N] [--json] [--mode strict|balanced|monitor]` to compute offline precision/recall proxies, false-strip rates, latency quantiles (`p50`/`p95`/`p99`), cache hit rates, evidence-kind breakdowns, tarpit/rug-pull/budget summaries, and threshold calibration suggestions directly from local JSONL logs.
+- **Non-Destructive Security Gate Mutation Testing (`tests/mutation_check.py`, `.github/workflows/ci.yml`, `setup.sh`):**
+  - Added an automated 28-mutant security-gate verification harness (`M01`–`M28`) that injects in-memory faults into every critical security gate (SSRF, Unicode evasion, framing, Dashboard auth/CSRF/CSV, Scanner control-plane/SNI/sniffing/tarpit, Artifact Shield pickle/bomb/kubeconfig/npm, Gateway path/auth, Guardrails PII/rug-pull/budget/auditor, `d3` validation, terminal escapes, non-ASCII auth, disk settings validation) and verifies **28/28 mutants killed (`100.0%`)** on every CI run.
+
+### Runtime Security Hardening Closure
+- **UTF-8-Safe Constant-Time Secret Comparison (`gatenx.config`, `gatenx.dashboard`, `gatenx.gateway`, `gatenx.intel`, `gatenx.scanner`):**
+  - Added `safe_compare_secret(a, b)` comparing UTF-8 bytes via `hmac.compare_digest`, eliminating `TypeError` crashes on non-ASCII auth headers across all four services.
+- **ReDoS Elimination (`gatenx.guardrails`, `gatenx.intel`):**
+  - Bounded quantifiers in `_SELF_COMPROMISE_PATTERNS` (`untrusted_pip_install`/`untrusted_npm_install`: `1,125 ms → 3.77 ms` on 60 KB adversarial input) and `artifact_trap` (`53.8 ms → 9.16 ms` on 40 KB input).
+- **Long-Response Auditing Past 64 KB (`gatenx.guardrails`):**
+  - Upgraded `ResponseAuditor` to retain both a head buffer and a sliding tail window so self-compromise tool calls/leaks appended past 64 KB–256 KB are always audited.
+- **Gateway Credential & Log Hygiene (`gatenx.gateway`):**
+  - Stripped `Cookie` and mismatched cross-provider API keys (e.g. `sk-ant-` to non-Anthropic hosts, cloud keys to loopback Ollama) prior to upstream forwarding, and capped logged `model` names to 120 characters.
+- **RateLimiter Saturation & Framing Hardening (`gatenx.guardrails`, `gatenx.config`, `gatenx.scanner`, `gatenx.settings`, `gatenx.wizard`):**
+  - Hardened `RateLimiter` with 128-char key caps, `OrderedDict` LRU ordering, and fail-closed saturation (`429`) instead of evicting active clients' rate windows.
+  - Added a 20-digit guard in `parse_content_length()` prior to `int()` (preventing Python 3.11+ integer-string-limit `ValueError` crashes) and stripped `U+2800` (Braille Pattern Blank) in `normalize_for_scan()`.
+  - Enforced Artifact Shield blocking on failed decompression when `artifact_shield.enabled` is active in `strict`/`sanitize` modes even if `strip_enabled=False`.
+  - Validated persisted `settings.json` through `validate_and_merge_settings()` with per-field recovery on startup, preventing crashes or `file://`/`ftp://` upstream injection from tampered disk files.
+  - Hardened Linux `install_ca_trust()` to reject symlink paths, validate PEM format and `<= 64 KB` size in Python, and install via `sudo install -m 0644 /dev/stdin`.
+
 ## [0.3.1] — 2026-12-29
 
 Comprehensive security hardening release across every GateNx layer (zero new core dependencies; 100% Python stdlib core) backed by a formal [THREAT-MODEL.md](THREAT-MODEL.md) and three new end-to-end hardening test suites (`test_wave1_e2e.py`, `test_wave2_e2e.py`, `test_wave3_e2e.py`).
