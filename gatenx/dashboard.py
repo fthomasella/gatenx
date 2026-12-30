@@ -43,6 +43,7 @@ from gatenx.config import (
     SCANNER_PORT,
     HardenedHTTPServer,
     append_jsonl,
+    safe_compare_secret,
     is_allowed_loopback_origin,
     is_loopback_host_header,
     is_loopback_ip,
@@ -125,7 +126,7 @@ def check_admin_token(headers) -> bool:
     auth = (headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         candidates.append(auth[7:].strip())
-    return any(hmac.compare_digest(c, expected) for c in candidates if c)
+    return any(safe_compare_secret(c, expected) for c in candidates if c)
 
 
 def is_allowed_dashboard_host(host_header: str, *, client_ip: str = "") -> bool:

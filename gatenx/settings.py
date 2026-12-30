@@ -255,7 +255,11 @@ def validate_and_merge_settings(current: dict[str, Any], incoming: dict[str, Any
 
 
 def load_saved_settings(path: Path | None = None) -> dict[str, Any]:
-    """Load effective settings by merging defaults with persisted `settings.json`."""
+    """Load effective settings by validating persisted `settings.json` against safe defaults.
+
+    Never crashes on corrupted/tampered values and never accepts non-http(s) upstreams or
+    non-numeric thresholds from disk.
+    """
     target = path or SETTINGS_PATH
     base = default_settings()
     with _SETTINGS_LOCK:
@@ -263,11 +267,36 @@ def load_saved_settings(path: Path | None = None) -> dict[str, Any]:
             return base
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return _deep_merge(base, raw)
         except Exception:
             return base
-    return base
+        if not isinstance(raw, dict):
+            return base
+        merged, errs = validate_and_merge_settings(base, raw)
+        if not errs:
+            return merged
+        # Granular per-section recovery: keep valid sections while rejecting tampered fields
+        recovered = copy.deepcopy(base)
+        for top_key in ("mode", "profile"):
+            if top_key in raw:
+                cand, ce = validate_and_merge_settings(recovered, {top_key: raw[top_key]})
+                if not ce:
+                    recovered = cand
+        for section in ("gateway", "scanner", "intel"):
+            sec_val = raw.get(section)
+            if isinstance(sec_val, dict):
+                for sk, sv in sec_val.items():
+                    cand, ce = validate_and_merge_settings(recovered, {section: {sk: sv}})
+                    if not ce:
+                        recovered = cand
+                    elif section == "gateway" and sk == "model_routes" and isinstance(sv, dict):
+                        # Keep valid http(s) routes while dropping poisoned entries
+                        clean_routes = {}
+                        for rk, rv in sv.items():
+                            if _is_valid_http_url(str(rv)):
+                                clean_routes[str(rk).strip()] = str(rv).strip().rstrip("/")
+                        if clean_routes:
+                            recovered["gateway"]["model_routes"].update(clean_routes)
+        return recovered
 
 
 def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:

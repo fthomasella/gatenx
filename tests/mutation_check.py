@@ -199,6 +199,27 @@ MUTANTS: list[tuple[str, str, str, dict, list[str]]] = [
         {"side_effect": lambda v, max_len=None: str(v)[:max_len] if max_len else str(v)},
         ["tests.test_wave3_e2e.TestStatusTerminalSanitization.test_get_recent_alerts_and_render_strip_terminal_escapes_from_logs"],
     ),
+    (
+        "M26_safe_compare_secret_non_ascii",
+        "Revert safe_compare_secret to ASCII-only hmac.compare_digest (TypeError DoS)",
+        "gatenx.config.safe_compare_secret",
+        {"side_effect": lambda a, b: __import__("hmac").compare_digest(a, b)},
+        ["tests.test_hardening_closure.TestHardeningClosureUnit.test_non_ascii_secrets_never_crash_compare_digest"],
+    ),
+    (
+        "M27_settings_disk_validation",
+        "Bypass validate_and_merge_settings when loading tampered settings.json",
+        "gatenx.settings.validate_and_merge_settings",
+        {"side_effect": lambda base, raw: ({**base, **raw}, [])},
+        ["tests.test_hardening_closure.TestHardeningClosureUnit.test_load_saved_settings_validates_and_sanitizes_tampered_disk_file"],
+    ),
+    (
+        "M28_response_auditor_tail_window",
+        "Disable ResponseAuditor sliding tail window (miss late leaks >64 KB)",
+        "gatenx.guardrails.ResponseAuditor.analyze",
+        {"return_value": []},
+        ["tests.test_hardening_closure.TestHardeningClosureUnit.test_response_auditor_head_plus_tail_catches_late_compromise_past_256kb"],
+    ),
 ]
 
 

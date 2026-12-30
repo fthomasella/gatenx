@@ -535,14 +535,30 @@ def install_ca_trust(*, force_renew: bool = False, non_interactive: bool = False
             return False
         _info("Installing GateNx CA into Linux system trust store (requires sudo)...")
         try:
-            r1 = subprocess.run(["sudo", "cp", str(ca_cert), dst], timeout=30)
+            if ca_cert.is_symlink():
+                _warn(f"Refusing to install CA certificate from symlink path: {ca_cert}")
+                return False
+            pem_bytes = ca_cert.read_bytes()
+            if (
+                len(pem_bytes) > 65536
+                or b"-----BEGIN CERTIFICATE-----" not in pem_bytes
+                or b"-----END CERTIFICATE-----" not in pem_bytes
+            ):
+                _warn(f"Refusing to install invalid CA PEM certificate: {ca_cert}")
+                return False
+            # Stream validated PEM bytes via stdin into `sudo install` so no symlink can be followed
+            r1 = subprocess.run(
+                ["sudo", "install", "-m", "0644", "/dev/stdin", dst],
+                input=pem_bytes,
+                timeout=30,
+            )
             r2 = subprocess.run(["sudo", "update-ca-certificates"], timeout=30) if r1.returncode == 0 else r1
             if r1.returncode == 0 and r2.returncode == 0:
                 _ok("GateNx CA trusted in Linux system trust store.")
                 return True
         except Exception as e:
             _warn(f"Could not auto-trust CA: {e}")
-        _info(f"Manual commands:\n    sudo cp {ca_cert} {dst}\n    sudo update-ca-certificates")
+        _info(f"Manual commands:\n    sudo install -m 0644 {ca_cert} {dst}\n    sudo update-ca-certificates")
         return False
     else:
         _info(f"Import {ca_cert} into your OS Trusted Root Certification Authorities store.")

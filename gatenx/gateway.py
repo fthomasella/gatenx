@@ -67,6 +67,7 @@ from gatenx.config import (
     parse_content_length,
     read_body_with_deadline,
     redact_url_for_log,
+    safe_compare_secret,
     sanitize_id,
     sanitize_surrogates,
 )
@@ -930,7 +931,7 @@ def _check_gateway_auth(headers, required_key: str | None = None) -> bool:
         candidates.append(auth[7:].strip())
     if headers.get("x-api-key"):
         candidates.append(str(headers.get("x-api-key")).strip())
-    return any(hmac.compare_digest(c, expected) for c in candidates if c)
+    return any(safe_compare_secret(c, expected) for c in candidates if c)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1148,7 +1149,7 @@ class GW(BaseHTTPRequestHandler):
         fwd_headers = {
             k: v for k, v in self.headers.items()
             if k.lower() not in (
-                "host", "content-length", "connection",
+                "host", "content-length", "connection", "cookie",
                 "keep-alive", "proxy-connection", "transfer-encoding",
             ) and k.lower() not in INTERNAL_CORRELATION_HEADERS
         }
@@ -1158,9 +1159,9 @@ class GW(BaseHTTPRequestHandler):
                 kl = hk.lower()
                 val = str(fwd_headers[hk]).strip()
                 if kl == "authorization" and val.lower().startswith("bearer "):
-                    if hmac.compare_digest(val[7:].strip(), GATEWAY_API_KEY):
+                    if safe_compare_secret(val[7:].strip(), GATEWAY_API_KEY):
                         del fwd_headers[hk]
-                elif kl == "x-api-key" and hmac.compare_digest(val, GATEWAY_API_KEY):
+                elif kl == "x-api-key" and safe_compare_secret(val, GATEWAY_API_KEY):
                     del fwd_headers[hk]
         modified = False
         hits = []
@@ -1230,7 +1231,7 @@ class GW(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"message": "gatenx: JSON object body required for LLM endpoint"}})
                 return
             raw_model = body.get("model", "")
-            model_name = raw_model if isinstance(raw_model, str) else "?"
+            model_name = sanitize_surrogates(raw_model.strip())[:120] if isinstance(raw_model, str) and raw_model.strip() else "?"
             upstream = resolve_upstream(model_name)
             if not agent_id and isinstance(body.get("user"), str):
                 agent_id = sanitize_id(body.get("user"))
@@ -1328,7 +1329,7 @@ class GW(BaseHTTPRequestHandler):
                 try:
                     parsed_aux = json.loads(raw)
                     if isinstance(parsed_aux, dict) and isinstance(parsed_aux.get("model"), str):
-                        model_name = parsed_aux["model"]
+                        model_name = sanitize_surrogates(parsed_aux["model"].strip())[:120] or "?"
                         upstream = resolve_upstream(model_name)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     parsed_aux = None
@@ -1383,6 +1384,18 @@ class GW(BaseHTTPRequestHandler):
 
         if upstream is not None:
             upstream = _resolve_fallback_upstream(self.headers, path, upstream, model_name=model_name)
+            # Prevent accidental cross-provider API key leakage when routing across LLM backends
+            up_host = (urllib.parse.urlparse(upstream).hostname or "").lower()
+            for hk in list(fwd_headers.keys()):
+                kl = hk.lower()
+                val = str(fwd_headers[hk]).strip()
+                tok = val[7:].strip() if (kl == "authorization" and val.lower().startswith("bearer ")) else val
+                if kl == "x-api-key" and tok.startswith("sk-ant-") and up_host != "api.anthropic.com":
+                    del fwd_headers[hk]
+                elif kl == "authorization" and tok.startswith(("sk-proj-", "sk-or-")) and up_host == "api.anthropic.com":
+                    del fwd_headers[hk]
+                elif up_host in ("127.0.0.1", "localhost", "::1") and tok.startswith(("sk-ant-", "sk-proj-", "sk-or-")):
+                    del fwd_headers[hk]
 
         if hits:
             log({

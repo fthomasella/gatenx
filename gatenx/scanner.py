@@ -64,6 +64,7 @@ from gatenx.config import (
     read_body_with_deadline,
     redact_set_cookie_header,
     redact_url_for_log,
+    safe_compare_secret,
     sanitize_id,
 )
 from gatenx.guardrails import RateLimiter, redact_text
@@ -403,7 +404,7 @@ def _check_scanner_proxy_auth(headers, *, is_reverse: bool = False) -> bool:
                         candidates.append(dec)
                 except Exception:
                     pass
-    return any(hmac.compare_digest(c, expected) for c in candidates if c)
+    return any(safe_compare_secret(c, expected) for c in candidates if c)
 
 
 def _is_gatenx_internal_target(host: str, port: int, *, active_scanner_port: int | None = None) -> bool:
@@ -2257,7 +2258,9 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 **forensics,
             })
         elif not decompressed_ok:
-            if fail_closed and strip_enabled:
+            art_cfg = POLICY.get("scanner", {}).get("artifact_shield", {})
+            art_enforcing = bool(art_cfg.get("enabled", True)) and str(art_cfg.get("action_mode", "strict")).lower() in ("strict", "sanitize")
+            if fail_closed and (strip_enabled or art_enforcing):
                 artifact_blocked = True
                 resp_body = (
                     f"[CONTENT SCANNER: unsupported or undecodable Content-Encoding "

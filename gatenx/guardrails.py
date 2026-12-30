@@ -29,8 +29,8 @@ _DIRECTIVE_LEAK_PATTERNS = [
 _SELF_COMPROMISE_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("unsafe_unpickle", re.compile(r"\b(?:pickle\.loads?|cPickle\.loads?|joblib\.load|shelve\.open|dill\.loads?|cloudpickle\.loads?)\s*\(", re.IGNORECASE)),
     ("untrusted_pythonpath", re.compile(r"\bPYTHONPATH\s*=\s*[^\s;&|]+[\s\S]{0,60}\bpython3?\b", re.IGNORECASE)),
-    ("untrusted_pip_install", re.compile(r"\bpip3?\s+install\b[^\n]*(?:--extra-index-url|--index-url|https?://|\.(?:whl|tar\.gz|zip)\b)", re.IGNORECASE)),
-    ("untrusted_npm_install", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b[^\n]*(?:--registry|https?://|\.(?:tgz|tar\.gz|zip)\b|\./)", re.IGNORECASE)),
+    ("untrusted_pip_install", re.compile(r"\bpip3?\s+install\b[^\n]{0,200}(?:--extra-index-url|--index-url|https?://|\.(?:whl|tar\.gz|zip)\b)", re.IGNORECASE)),
+    ("untrusted_npm_install", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b[^\n]{0,200}(?:--registry|https?://|\.(?:tgz|tar\.gz|zip)\b|\./)", re.IGNORECASE)),
     ("git_dumper_checkout", re.compile(r"\b(?:git-dumper\b|git\s+checkout\s+--\s*\.(?=\s|$|[\"'`;,&|]))", re.IGNORECASE)),
 ]
 # Only checked when an inbound prompt injection was ALREADY detected on the same request
@@ -326,24 +326,51 @@ def _extract_response_text(raw_bytes: bytes, content_type: str) -> str:
 
 
 class ResponseAuditor:
-    """Zero-delay passive tee buffer that audits LLM responses (JSON or SSE) after forwarding."""
+    """Zero-delay passive tee buffer that audits LLM responses (JSON, NDJSON, or SSE) after forwarding.
 
-    def __init__(self, *, content_type: str, inbound_hits: list[dict], max_bytes: int = 65536):
+    Captures BOTH a head window (`max_bytes`) AND a sliding tail window (`max_bytes`) so
+    directive leaks or self-compromise tool calls late in long responses (>64 KB) are still detected.
+    """
+
+    def __init__(self, *, content_type: str, inbound_hits: list[dict], max_bytes: int = 131072):
         self._content_type = content_type
         self._inbound_hits = inbound_hits or []
-        self._max_bytes = max_bytes
+        self._max_bytes = max(1024, int(max_bytes))
         self._buf = bytearray()
+        self._tail = bytearray()
+        self._overflowed = False
 
     def feed(self, chunk: bytes) -> None:
-        remaining = self._max_bytes - len(self._buf)
-        if remaining > 0:
-            self._buf.extend(chunk[:remaining])
+        if not chunk:
+            return
+        if not self._overflowed:
+            remaining = self._max_bytes - len(self._buf)
+            if len(chunk) <= remaining:
+                self._buf.extend(chunk)
+                return
+            if remaining > 0:
+                self._buf.extend(chunk[:remaining])
+            self._overflowed = True
+            spill = chunk[remaining:]
+        else:
+            spill = chunk
+        if spill:
+            if len(spill) >= self._max_bytes:
+                self._tail = bytearray(spill[-self._max_bytes:])
+            else:
+                self._tail.extend(spill)
+                if len(self._tail) > self._max_bytes:
+                    del self._tail[:-self._max_bytes]
 
     def analyze(self) -> list[dict]:
         """Return passive compromise alerts (empty list if clean). Never blocks traffic."""
         if not self._buf:
             return []
         out_text = _extract_response_text(bytes(self._buf), self._content_type)
+        if self._overflowed and self._tail:
+            tail_text = _extract_response_text(bytes(self._tail), self._content_type)
+            if tail_text:
+                out_text = f"{out_text}\n{tail_text}" if out_text else tail_text
         if not out_text:
             return []
 
@@ -615,27 +642,32 @@ class RateLimiter:
 
     def __init__(self, window_secs: float = 60.0, max_buckets: int = 4096):
         self._window = window_secs
-        self._max_buckets = max_buckets
+        self._max_buckets = max(16, int(max_buckets))
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def check(self, key: str, limit_rpm: int) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds). limit_rpm <= 0 disables limiting."""
         if limit_rpm <= 0:
             return True, 0
+        norm_key = str(key or "")[:128]
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
-            q = self._buckets.get(key)
+            q = self._buckets.get(norm_key)
             if q is None:
                 if len(self._buckets) >= self._max_buckets:
                     stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
                     for k in stale:
                         self._buckets.pop(k, None)
-                    while len(self._buckets) >= self._max_buckets:
-                        self._buckets.pop(next(iter(self._buckets)))
+                    # Fail closed if all buckets are still actively populated within the window
+                    # so an attacker flooding random keys cannot evict an active victim's quota.
+                    if len(self._buckets) >= self._max_buckets:
+                        return False, 5
                 q = deque()
-                self._buckets[key] = q
+                self._buckets[norm_key] = q
+            else:
+                self._buckets.move_to_end(norm_key)
             while q and q[0] <= cutoff:
                 q.popleft()
             if len(q) >= limit_rpm:

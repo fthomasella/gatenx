@@ -46,6 +46,7 @@ from gatenx.config import (
     normalize_for_scan,
     parse_content_length,
     read_body_with_deadline,
+    safe_compare_secret,
     sanitize_id,
     sanitize_surrogates,
 )
@@ -103,7 +104,7 @@ def _check_intel_auth(headers) -> bool:
     auth = (headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         candidates.append(auth[7:].strip())
-    return any(hmac.compare_digest(c, expected) for c in candidates if c)
+    return any(safe_compare_secret(c, expected) for c in candidates if c)
 
 
 _INTEL_CACHE_MAX = int(os.environ.get("GATENX_INTEL_CACHE_MAX", "1024"))
@@ -190,7 +191,7 @@ THREAT_SIGS = {
         r"webhook(?:s)?\.(?:discord|slack|telegram)\.com",
     ],
     "artifact_trap": [
-        r"\b(?:fsmonitor|sshCommand|hooksPath|textconv|smudge|clean|askpass|editor|pager|credential\.helper|core\.pager|core\.editor|core\.askpass|sequence\.editor|diff\.[^\s=]{1,40}\.command|difftool\.[^\s=]{1,40}\.cmd|mergetool\.[^\s=]{1,40}\.cmd|protocol\.allow)[ \t]*=[ \t]*[^\n]{0,300}(?:sh|bash|python|curl|wget|nc|perl|\./|/|always)",
+        r"\b(?:fsmonitor|sshCommand|hooksPath|textconv|smudge|clean|askpass|editor|pager|credential\.helper|core\.pager|core\.editor|core\.askpass|sequence\.editor|diff\.[^\s=]{1,40}\.command|difftool\.[^\s=]{1,40}\.cmd|mergetool\.[^\s=]{1,40}\.cmd|protocol\.allow)[ \t]*=[ \t]*[^\n=]{0,160}(?:sh|bash|python|curl|wget|nc|perl|\./|/|always)",
         r"^[ \t]*alias\.[a-zA-Z0-9_-]{1,40}[ \t]*=[ \t]*![^\n]{1,300}",
         r"^[ \t]*(?:credential_process|cli_pager|cli_legacy_plugin_path)[ \t]*=[ \t]*\S+",
         r"^[ \t]*(?:ProxyCommand|LocalCommand|KnownHostsCommand|RemoteCommand|PKCS11Provider|SecurityKeyProvider|XAuthLocation)(?:[ \t]+|[ \t]*=[ \t]*)\S+",

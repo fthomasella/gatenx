@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
 import base64
+import hmac
 import ipaddress
 import json
 import os
@@ -284,13 +285,24 @@ _EXTRA_INVISIBLE_CHARS = frozenset({
     "\u115f",  # Hangul Choseong Filler
     "\u1160",  # Hangul Jungseong Filler
     "\u180e",  # Mongolian Vowel Separator
+    "\u2800",  # Braille Pattern Blank
     "\u3164",  # Hangul Filler
     "\uffa0",  # Halfwidth Hangul Filler
 })
 _ZERO_WIDTH_RE = re.compile(
     r"[\u00ad\u034f\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
-    r"\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+
+
+def safe_compare_secret(a: object, b: object) -> bool:
+    """Constant-time secret comparison safe on arbitrary non-ASCII Unicode strings."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
+        return False
+    return hmac.compare_digest(
+        a.encode("utf-8", errors="surrogatepass"),
+        b.encode("utf-8", errors="surrogatepass"),
+    )
 
 
 def sanitize_surrogates(text: str) -> str:
@@ -1163,6 +1175,9 @@ def parse_content_length(header_value, max_bytes: int = MAX_REQUEST_BODY) -> tup
         return 0, None
     if not raw.isascii() or not raw.isdigit():
         return 0, "Invalid Content-Length"
+    # Guard before int() against Python 3.11+ int_max_str_digits (4300-digit ValueError crash)
+    if len(raw) > 20:
+        return 0, "Payload Too Large"
     length = int(raw)
     if length < 0:
         return 0, "Invalid Content-Length"
