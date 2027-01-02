@@ -106,7 +106,8 @@ def _root_module_name(name: str) -> str:
 def check_zero_deps_ast() -> list[str]:
     """Check 1: All gatenx/*.py imports must be stdlib or gatenx (ML lazy-only in classifier.py)."""
     errors: list[str] = []
-    stdlib = sys.stdlib_module_names | {"__future__", "gatenx"}
+    # Include tomllib (stdlib since Python 3.11, guarded with ImportError fallback on 3.10)
+    stdlib = sys.stdlib_module_names | {"__future__", "gatenx", "tomllib"}
 
     for py_file in sorted(GATENX_DIR.glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
