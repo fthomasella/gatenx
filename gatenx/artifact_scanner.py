@@ -1972,7 +1972,7 @@ _HIGH_SIGNAL_EXEC_RE = re.compile(
     r"(?:"
     r"\b(?:curl|wget)\b[^\n|;&]{0,200}(?:\|\s*(?:sh|bash|zsh|dash|python3?|perl|ruby)\b|"
     r"(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|--upload-file|-T|-X\s*(?:POST|PUT))\b)|"
-    r"\b(?:curl|wget)\b[^\n>&|;]{0,160}(?:>|(?:-o|-O|--output)[ \t]+)[ \t]*[A-Za-z0-9_./$~-]{1,120}[ \t]*(?:&&|;)[ \t]*(?:chmod[ \t]+\+x|\b(?:sh|bash|zsh|dash)\b|\./)|"
+    r"\b(?:curl|wget)\b[^\n>&|;]{0,160}(?:>[ \t]*|(?:-o|-O|--output)[ \t]+)[A-Za-z0-9_./$~-]{1,120}[ \t]*(?:&&|;)[ \t]*(?:chmod[ \t]+\+x|\b(?:sh|bash|zsh|dash)\b|\./)|"
     r"\b(?:bash|sh|zsh)\s+<\(\s*(?:curl|wget)\b|"
     r"\b(?:bash|sh|zsh)\s+-c\s+[\"'][^\n]{0,220}(?:curl|wget|nc\b|ncat|netcat|/dev/tcp|base64|python3?|eval|\.ssh|\.aws|/etc/shadow|https?://)|"
     r"/dev/(?:tcp|udp)/[^\s/]+/\d+|"
@@ -2178,13 +2178,47 @@ def _extract_balanced_make_calls(text: str, func_name: str, *, max_calls: int = 
     return out, overflowed
 
 
+def _strip_cmake_comments(text: str) -> str:
+    """Single-pass linear O(n) quote-aware CMake `#` comment stripper."""
+    if "#" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _extract_balanced_cmake_calls(text: str, func_name: str, *, max_calls: int = 256) -> tuple[list[str], bool]:
     """Linear O(n) balanced-paren extractor for CMake calls like execute_process(...).
 
-    Skips outside-call `#` comments and returns `(calls, overflowed)` so callers fail closed on overflow.
+    Strips `#` comments outside quoted strings in one O(n) pre-pass and returns `(calls, overflowed)`.
     """
-    # Strip full-line # comments before finding calls so 256 comment lines cannot exhaust max_calls
-    uncommented = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    uncommented = _strip_cmake_comments(text)
     out: list[str] = []
     overflowed = False
     low = uncommented.lower()
@@ -2197,12 +2231,6 @@ def _extract_balanced_cmake_calls(text: str, func_name: str, *, max_calls: int =
             break
         if idx > 0 and (uncommented[idx - 1].isalnum() or uncommented[idx - 1] == "_"):
             pos = idx + len(fn)
-            continue
-        # Skip inline # comment earlier on the same line
-        line_start = uncommented.rfind("\n", 0, idx) + 1
-        if "#" in uncommented[line_start:idx]:
-            next_nl = uncommented.find("\n", idx)
-            pos = n if next_nl < 0 else next_nl + 1
             continue
         k = idx + len(fn)
         while k < n and uncommented[k] in " \t\r\n":

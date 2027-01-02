@@ -699,7 +699,7 @@ class SessionBudgetGuard:
 
     @staticmethod
     def _key_prefix(clean_key: str) -> str:
-        return clean_key.split(":", 1)[0] if ":" in clean_key else ""
+        return clean_key.rsplit(":", 1)[0] if ":" in clean_key else ""
 
     def _prune_expired_buckets_locked(self, cutoff: float, ts: float) -> None:
         if (ts - self._last_prune_ts) < 1.0:
