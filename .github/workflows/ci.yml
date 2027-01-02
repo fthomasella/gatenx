@@ -32,6 +32,9 @@ jobs:
       - name: Syntax check
         run: python -m py_compile gatenx/*.py labs/*.py tests/*.py
 
+      - name: Run static security linter & ReDoS fuzzer
+        run: python tests/security_lint.py
+
       - name: Verify zero-dependency core imports
         run: |
           python -c "

@@ -224,7 +224,7 @@ if [ "$SKIP_TESTS" = false ]; then
   info "Running test suites..."
   SETUP_TEST_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gatenx-setup-tests.XXXXXX")"
   trap 'rm -rf "$SETUP_TEST_LOG_DIR"' EXIT
-  for suite in test_security.py test_policy_and_arch.py test_artifact_defense.py test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py test_audit_regressions.py test_wave1_e2e.py test_wave2_e2e.py test_wave3_e2e.py test_v040_stage1_evidence.py test_v040_stage2_tarpit_drift.py test_v040_stage3_budget_mcp_drift.py test_v040_stage4_measure.py test_hardening_closure.py test_build_agent_traps.py mutation_check.py; do
+  for suite in security_lint.py test_security.py test_policy_and_arch.py test_artifact_defense.py test_settings_and_openrouter.py test_multi_agent.py test_cli_wizard.py test_audit_regressions.py test_wave1_e2e.py test_wave2_e2e.py test_wave3_e2e.py test_v040_stage1_evidence.py test_v040_stage2_tarpit_drift.py test_v040_stage3_budget_mcp_drift.py test_v040_stage4_measure.py test_hardening_closure.py test_build_agent_traps.py mutation_check.py; do
     if GATENX_LOG_DIR="$SETUP_TEST_LOG_DIR" python3 "tests/$suite" >/dev/null 2>&1; then
       ok "$suite: PASSED"
     else

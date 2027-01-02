@@ -26,24 +26,39 @@ cd gatenx
 ./setup.sh
 ```
 
-## Running Tests
+## Running Tests & Security Gates
+
+Install the local pre-commit security hook once after cloning:
 
 ```bash
-make security     # 31 security & regression tests (zero deps)
-make policy       # 21 policy, protocol adapter, guardrail & stack tests (zero deps)
-make e2e          # 11 end-to-end pipeline tests (neural + d3)
-make features     # 14 feature validation checks
-make test         # runs all of the above
-make benchmark    # regex vs neural vs full 3-stage benchmark (27 cases)
+make install-hooks
 ```
 
-## Engineering Guidelines
+Run the automated gates locally (all zero-dependency except `make e2e` and `make benchmark`):
 
-- **Keep the core stdlib-only:** `gatenx/gateway.py`, `adapters.py`, `config.py`, `policy.py`, `guardrails.py`, `http_pool.py`, `dashboard.py`, and `status.py` must NOT import third-party packages.
-- **Optional ML dependencies** (`transformers`, `torch`, `onnxruntime`, `optimum`) belong only in `gatenx/classifier.py` (lazy-loaded).
-- **Never block legitimate agent outbound work:** defenses focus on inbound untrusted data (web pages, tool outputs, MCP tool descriptions); outbound response auditing must stay passive.
-- **Test both sides:** every new signature or detection rule must include both a true-positive and a true-negative test case.
-- **Keep the repo clean:** never commit internal IPs, local paths, API keys, or private framework names.
+```bash
+make security-lint # AST zero-deps/unsafe-API linter, 140+ regex ReDoS fuzzer & dogfooding
+make unit          # full zero-dependency unittest discovery suite
+make artifacts     # Artifact Shield & live HTTPS proxy E2E suite
+make mutation      # 34-mutant security-gate mutation check (100% kill rate required)
+make test          # runs security-lint + unit + artifacts + mutation
+make e2e           # end-to-end 3-stage pipeline tests (neural + d3)
+make benchmark     # regex vs neural vs full 3-stage benchmark
+```
+
+## Engineering & Security Guidelines
+
+All contributors and coding agents MUST read and follow [AGENTS.md](AGENTS.md) and [THREAT-MODEL.md](THREAT-MODEL.md) before opening a PR. Key invariants enforced automatically by `tests/security_lint.py` and CI:
+
+- **Zero-ReDoS & linear time (CWE-1333 / CWE-407):** No backtracking regexes or `O(N^2)` document scans inside loops. Every compiled regex in `gatenx/` is fuzzed by `tests/security_lint.py`.
+- **Fail-closed bounds:** Never silently slice security checks (`items[:64]`, `deque(maxlen=...)`); fail closed on overflow or propagate `truncated=True`.
+- **Independent checks:** Never chain independent security inspections with `elif` or `or` short-circuiting.
+- **Canonicalize before inspecting:** Decompress `Content-Encoding`, unwrap continuations, parse structured formats, and normalize text before matching or metering.
+- **Keep the core stdlib-only:** Every module under `gatenx/` must remain Python 3.10+ stdlib-only (`transformers`/`torch`/`onnxruntime` lazy-loaded only inside `gatenx/classifier.py`).
+- **Bounded file/stream I/O:** Never use unbounded `for line in f:` on untrusted or JSONL log files — always use bounded `readline()` with chunked draining.
+- **Never block legitimate agent outbound work:** defenses focus on inbound untrusted data (web pages, tool outputs, MCP tool descriptions, downloaded artifacts); outbound response auditing stays passive.
+- **Test both sides + mutants:** every new signature, parser, or security gate must include true-positive, true-negative, bypass, and adversarial timing tests plus a mutant in `tests/mutation_check.py`.
+- **Keep the repo clean:** never commit `security/`, `images/security/`, internal IPs, local paths, API keys, or private report names.
 
 ## Project Structure
 

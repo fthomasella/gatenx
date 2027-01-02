@@ -166,8 +166,8 @@ def _get_docker_gateway_ips() -> set[str]:
     gateways: set[str] = set()
     try:
         with open("/proc/net/route", "r", encoding="utf-8") as f:
-            next(f, None)
-            for line in f:
+            route_lines = f.read(65_536).splitlines()
+        for line in route_lines[1:]:
                 parts = line.strip().split()
                 if len(parts) < 4:
                     continue
@@ -307,11 +307,25 @@ def _iter_recent_jsonl(path, max_bytes: int = _DASH_MAX_LOG_READ):
         size = path.stat().st_size
         if size == 0:
             return
+        _max_line_bytes = 256 * 1024
         with open(path, "rb") as f:
             if size > max_bytes:
                 f.seek(size - max_bytes)
-                f.readline()  # drop partial first line
-            for raw_line in f:
+                # Drop partial first line safely using bounded chunks
+                while True:
+                    drop = f.readline(65_536)
+                    if not drop or drop.endswith(b"\n"):
+                        break
+            while True:
+                raw_line = f.readline(_max_line_bytes + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > _max_line_bytes and not raw_line.endswith(b"\n"):
+                    while True:
+                        chunk = f.readline(65_536)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                    continue
                 raw_line = raw_line.strip()
                 if not raw_line:
                     continue

@@ -1,9 +1,15 @@
-.PHONY: setup test security policy artifacts e2e features benchmark lab run run-gateway run-intel run-scanner run-dashboard run-status clean
+.PHONY: setup test security-lint unit security policy artifacts mutation install-hooks e2e features benchmark lab run run-gateway run-intel run-scanner run-dashboard run-status clean
 
 setup:
 	@./setup.sh
 
-test: security policy artifacts e2e features
+test: security-lint unit artifacts mutation
+
+security-lint:
+	@source .venv/bin/activate && python tests/security_lint.py
+
+unit:
+	@source .venv/bin/activate && python -m unittest discover -s tests -p "test_*.py"
 
 security:
 	@source .venv/bin/activate && python tests/test_security.py
@@ -13,6 +19,14 @@ policy:
 
 artifacts:
 	@source .venv/bin/activate && python tests/test_artifact_defense.py
+
+mutation:
+	@source .venv/bin/activate && python tests/mutation_check.py
+
+install-hooks:
+	@chmod +x scripts/pre-commit-security.sh
+	@ln -sf ../../scripts/pre-commit-security.sh .git/hooks/pre-commit
+	@echo "Installed pre-commit security hook -> .git/hooks/pre-commit"
 
 lab:
 	@source .venv/bin/activate && python labs/artifact_test_server.py --host 0.0.0.0 --port 8090

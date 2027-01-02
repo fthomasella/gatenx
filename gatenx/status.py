@@ -88,9 +88,19 @@ def _iter_today_events(path: Path):
     if not path.exists():
         return
     today = datetime.now().strftime("%Y-%m-%d")
+    _max_line_bytes = 256 * 1024
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
+            while True:
+                line = f.readline(_max_line_bytes + 1)
+                if not line:
+                    break
+                if len(line) > _max_line_bytes and not line.endswith("\n"):
+                    while True:
+                        chunk = f.readline(65_536)
+                        if not chunk or chunk.endswith("\n"):
+                            break
+                    continue
                 if today not in line:
                     continue
                 try:
