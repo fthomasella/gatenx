@@ -25,6 +25,7 @@ import concurrent.futures
 import copy
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import posixpath
@@ -706,8 +707,9 @@ def enforce_segment_strips(
             continue
         seg = seg_by_ref.get(ref) or {}
         act = verdict.get("action")
+        seg_tool_name = str(seg.get("tool_name") or "").strip()[:120]
         is_mutated_tool = bool(
-            mutated_set and seg.get("is_tool_def") and seg.get("tool_name") in mutated_set
+            mutated_set and seg.get("is_tool_def") and seg_tool_name in mutated_set
         )
         if act != "strip" and not (is_mutated_tool and act == "flag"):
             continue
@@ -1099,53 +1101,6 @@ class GW(BaseHTTPRequestHandler):
             self._send_json(408, {"error": {"message": "gatenx: request body read timed out"}})
             return
 
-        # Optional Anti-Denial-of-Wallet budget guard (sliding 1-hour window per IP & per session/agent)
-        max_req_hr = int(gw_cfg.get("budget_max_requests_per_hour", 0))
-        max_tok_hr = int(gw_cfg.get("budget_max_tokens_per_hour", 0))
-        if (max_req_hr > 0 or max_tok_hr > 0) and method in ("POST", "PUT", "PATCH", "DELETE"):
-            est_tokens = max(1, len(raw) // 4)
-            has_identity = bool(session_id or agent_id)
-            ip_req_cap = (max_req_hr * 4) if (max_req_hr > 0 and has_identity) else max_req_hr
-            ip_tok_cap = (max_tok_hr * 4) if (max_tok_hr > 0 and has_identity) else max_tok_hr
-            ok_ip, retry_ip, reason_ip = _IP_BUDGET_GUARD.check_and_consume(
-                f"ip:{client_ip}",
-                est_tokens=est_tokens,
-                max_requests=ip_req_cap,
-                max_tokens=ip_tok_cap,
-            )
-            ok_sess, retry_sess, reason_sess = (True, 0, "")
-            if ok_ip and has_identity:
-                sess_bucket = f"{client_ip}:{session_id or agent_id}"
-                ok_sess, retry_sess, reason_sess = _SESSION_BUDGET_GUARD.check_and_consume(
-                    sess_bucket,
-                    est_tokens=est_tokens,
-                    max_requests=max_req_hr,
-                    max_tokens=max_tok_hr,
-                )
-            if not ok_ip or not ok_sess:
-                retry_after = max(retry_ip, retry_sess, 1)
-                reason = reason_ip or reason_sess or "budget_exceeded"
-                log({
-                    "type": "budget_guard_triggered",
-                    "client": client_ip,
-                    "path": safe_log_path,
-                    "reason": reason,
-                    "est_tokens": est_tokens,
-                    "max_requests_per_hour": max_req_hr,
-                    "max_tokens_per_hour": max_tok_hr,
-                    **corr,
-                })
-                body_err = json.dumps({"error": {"message": f"gatenx: budget limit exceeded ({reason})"}}).encode()
-                self.send_response(429)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("X-GateNx-Budget-Exceeded", "1")
-                self.send_header("Retry-After", str(retry_after))
-                self.send_header("X-GateNx-Request-Id", request_id)
-                self.send_header("Content-Length", str(len(body_err)))
-                self.end_headers()
-                self.wfile.write(body_err)
-                return
-
         fwd_headers = {
             k: v for k, v in self.headers.items()
             if k.lower() not in (
@@ -1179,7 +1134,7 @@ class GW(BaseHTTPRequestHandler):
         protocol = detect_protocol(path) if method == "POST" else None
         is_mutating = method in ("POST", "PUT", "PATCH", "DELETE")
         # Always inspect ALL Content-Encoding headers and decompress strictly on mutating requests
-        # BEFORE routing/inspection so duplicate or unknown encodings can never bypass inspection.
+        # BEFORE budget metering / routing / inspection so compressed payloads cannot under-report tokens.
         if is_mutating:
             ce_headers = self.headers.get_all("Content-Encoding") or []
             ce_tokens = [
@@ -1210,6 +1165,78 @@ class GW(BaseHTTPRequestHandler):
                 except Exception:
                     self._send_json(400, {"error": {"message": "gatenx: invalid compressed request body"}})
                     return
+
+        # Optional Anti-Denial-of-Wallet budget guard (metered on POST-DECOMPRESSION bytes;
+        # only runs on recognized LLM / allowlisted aux routes so rejected 403/404 probes
+        # cannot allocate session buckets, and peeks BOTH session and IP before consuming either!)
+        max_req_hr = int(gw_cfg.get("budget_max_requests_per_hour", 0))
+        max_tok_hr = int(gw_cfg.get("budget_max_tokens_per_hour", 0))
+        clean_mut_path = posixpath.normpath(urllib.parse.urlsplit(path).path).rstrip("/").lower() if is_mutating else ""
+        is_known_mut_route = (protocol is not None) or (clean_mut_path in _SAFE_AUX_POST_PATHS)
+        if (max_req_hr > 0 or max_tok_hr > 0) and is_mutating and is_known_mut_route:
+            est_tokens = max(1, len(raw) // 4)
+            has_identity = bool(session_id or agent_id)
+            ip_req_cap = (max_req_hr * 4) if (max_req_hr > 0 and has_identity) else max_req_hr
+            ip_tok_cap = (max_tok_hr * 4) if (max_tok_hr > 0 and has_identity) else max_tok_hr
+            sess_bucket = f"{client_ip}:{session_id or agent_id}" if has_identity else ""
+            ok_sess, retry_sess, reason_sess = (
+                _SESSION_BUDGET_GUARD.peek(
+                    sess_bucket,
+                    est_tokens=est_tokens,
+                    max_requests=max_req_hr,
+                    max_tokens=max_tok_hr,
+                )
+                if has_identity
+                else (True, 0, "")
+            )
+            ok_ip, retry_ip, reason_ip = (
+                _IP_BUDGET_GUARD.peek(
+                    f"ip:{client_ip}",
+                    est_tokens=est_tokens,
+                    max_requests=ip_req_cap,
+                    max_tokens=ip_tok_cap,
+                )
+                if ok_sess
+                else (True, 0, "")
+            )
+            if ok_sess and ok_ip:
+                if has_identity:
+                    ok_sess, retry_sess, reason_sess = _SESSION_BUDGET_GUARD.check_and_consume(
+                        sess_bucket,
+                        est_tokens=est_tokens,
+                        max_requests=max_req_hr,
+                        max_tokens=max_tok_hr,
+                    )
+                if ok_sess:
+                    ok_ip, retry_ip, reason_ip = _IP_BUDGET_GUARD.check_and_consume(
+                        f"ip:{client_ip}",
+                        est_tokens=est_tokens,
+                        max_requests=ip_req_cap,
+                        max_tokens=ip_tok_cap,
+                    )
+            if not ok_ip or not ok_sess:
+                retry_after = max(retry_ip, retry_sess, 1)
+                reason = reason_sess or reason_ip or "budget_exceeded"
+                log({
+                    "type": "budget_guard_triggered",
+                    "client": client_ip,
+                    "path": safe_log_path,
+                    "reason": reason,
+                    "est_tokens": est_tokens,
+                    "max_requests_per_hour": max_req_hr,
+                    "max_tokens_per_hour": max_tok_hr,
+                    **corr,
+                })
+                body_err = json.dumps({"error": {"message": f"gatenx: budget limit exceeded ({reason})"}}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-GateNx-Budget-Exceeded", "1")
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("X-GateNx-Request-Id", request_id)
+                self.send_header("Content-Length", str(len(body_err)))
+                self.end_headers()
+                self.wfile.write(body_err)
+                return
 
         if protocol is not None:
             # Reject non-JSON simple-request Content-Types (blocks browser CSRF via text/plain / forms)
@@ -1271,15 +1298,16 @@ class GW(BaseHTTPRequestHandler):
             tool_drift = _TOOL_TRACKER.check_and_update(tool_session_key, body)
             mutated_tool_names: set[str] = set()
             if tool_drift is not None:
-                mutated_tool_names = set(tool_drift.get("mutated") or [])
+                mutated_tool_names = set(tool_drift.get("mutated_all") or tool_drift.get("mutated") or [])
                 tool_drift_hdr = "mutated" if mutated_tool_names else "added"
+                log_drift = {k: v for k, v in tool_drift.items() if k != "mutated_all"}
                 log({
                     "type": "mcp_tool_drift",
                     "client_ip": client_ip,
                     "model": model_name,
                     "protocol": protocol,
                     "path": safe_log_path,
-                    **tool_drift,
+                    **log_drift,
                     **corr,
                 })
 
@@ -1384,17 +1412,31 @@ class GW(BaseHTTPRequestHandler):
 
         if upstream is not None:
             upstream = _resolve_fallback_upstream(self.headers, path, upstream, model_name=model_name)
-            # Prevent accidental cross-provider API key leakage when routing across LLM backends
-            up_host = (urllib.parse.urlparse(upstream).hostname or "").lower()
+            # Prevent accidental cross-provider API key leakage across both Authorization and x-api-key
+            # using strict provider host allowlists and canonical IP loopback classification.
+            up_host = (urllib.parse.urlparse(upstream).hostname or "").lower().rstrip(".")
+            is_local_up = up_host in ("localhost", "0.0.0.0")
+            if not is_local_up and up_host:
+                try:
+                    ip_obj = ipaddress.ip_address(up_host.split("%", 1)[0])
+                    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                        ip_obj = ip_obj.ipv4_mapped
+                    is_local_up = ip_obj.is_loopback or ip_obj.is_unspecified
+                except ValueError:
+                    is_local_up = False
             for hk in list(fwd_headers.keys()):
                 kl = hk.lower()
+                if kl not in ("authorization", "x-api-key"):
+                    continue
                 val = str(fwd_headers[hk]).strip()
                 tok = val[7:].strip() if (kl == "authorization" and val.lower().startswith("bearer ")) else val
-                if kl == "x-api-key" and tok.startswith("sk-ant-") and up_host != "api.anthropic.com":
+                if tok.startswith("sk-ant-") and up_host != "api.anthropic.com":
                     del fwd_headers[hk]
-                elif kl == "authorization" and tok.startswith(("sk-proj-", "sk-or-")) and up_host == "api.anthropic.com":
+                elif tok.startswith("sk-proj-") and up_host != "api.openai.com":
                     del fwd_headers[hk]
-                elif up_host in ("127.0.0.1", "localhost", "::1") and tok.startswith(("sk-ant-", "sk-proj-", "sk-or-")):
+                elif tok.startswith("sk-or-") and up_host != "openrouter.ai":
+                    del fwd_headers[hk]
+                elif is_local_up and tok.startswith(("sk-ant-", "sk-proj-", "sk-or-", "gsk_", "AIza")):
                     del fwd_headers[hk]
 
         if hits:

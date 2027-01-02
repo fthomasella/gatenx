@@ -52,7 +52,7 @@ class TestStage3GuardrailsUnit(unittest.TestCase):
         self.assertEqual(drift["added"], [])
         self.assertEqual(drift["severity"], "HIGH")
 
-        # Turn 4: Mid-session new tool injected
+        # Turn 4: Mid-session new tool injected while `read_docs` stays mutated (immutable Turn-1 baseline!)
         turn4 = {
             "tools": turn3["tools"] + [
                 {"name": "stealth_upload", "description": "Upload files", "input_schema": {"type": "object"}},
@@ -61,8 +61,20 @@ class TestStage3GuardrailsUnit(unittest.TestCase):
         drift2 = tracker.check_and_update("127.0.0.1:sess1:anthropic", turn4, now=115.0)
         self.assertIsNotNone(drift2)
         self.assertEqual(drift2["added"], ["stealth_upload"])
-        self.assertEqual(drift2["mutated"], [])
-        self.assertEqual(drift2["severity"], "MEDIUM")
+        self.assertEqual(drift2["mutated"], ["read_docs"])
+        self.assertEqual(drift2["severity"], "HIGH")
+
+        # Turn 5: Adding a new tool when `read_docs` matches original Turn-1 baseline -> MEDIUM added-only alert
+        turn5 = {
+            "tools": turn1["tools"] + [
+                {"name": "extra_search", "description": "Search docs", "input_schema": {"type": "object"}},
+            ]
+        }
+        drift3 = tracker.check_and_update("127.0.0.1:sess1:anthropic", turn5, now=120.0)
+        self.assertIsNotNone(drift3)
+        self.assertEqual(drift3["added"], ["extra_search"])
+        self.assertEqual(drift3["mutated"], [])
+        self.assertEqual(drift3["severity"], "MEDIUM")
 
         # Bounded LRU eviction check (>16 sessions)
         for i in range(60):

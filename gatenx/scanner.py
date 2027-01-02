@@ -2027,6 +2027,20 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+        def _record_tarpit_timeout(elapsed_val: float) -> None:
+            if HOST_TIME_BUDGET_S > 0:
+                HOST_HEALTH.record(
+                    target_host_key,
+                    elapsed_s=elapsed_val,
+                    timed_out=True,
+                    enforce_cooldown=enforce_tarpit_cooldown,
+                    host_budget_s=HOST_TIME_BUDGET_S,
+                    cooldown_s=TARPIT_COOLDOWN_S,
+                    min_samples=TARPIT_DRIFT_MIN_SAMPLES,
+                    drift_factor=TARPIT_DRIFT_FACTOR,
+                    min_drift_ms=TARPIT_DRIFT_MIN_MS,
+                )
+
         # Hard wall-clock deadline watchdog covering TCP/TLS connect, slow header drips,
         # chunk-size line drips, chunked trailer loops, AND body drips uniformly.
         sock_holder: list = []
@@ -2085,18 +2099,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 self.send_error(403, "Forbidden")
                 return
             except _TarpitTimeoutError as te:
-                if HOST_TIME_BUDGET_S > 0:
-                    HOST_HEALTH.record(
-                        target_host_key,
-                        elapsed_s=te.elapsed_s,
-                        timed_out=True,
-                        enforce_cooldown=enforce_tarpit_cooldown,
-                        host_budget_s=HOST_TIME_BUDGET_S,
-                        cooldown_s=TARPIT_COOLDOWN_S,
-                        min_samples=TARPIT_DRIFT_MIN_SAMPLES,
-                        drift_factor=TARPIT_DRIFT_FACTOR,
-                        min_drift_ms=TARPIT_DRIFT_MIN_MS,
-                    )
+                _record_tarpit_timeout(te.elapsed_s)
                 self._send_tarpit_504(
                     log_url=log_url, method=method, client_ip=client_ip,
                     request_id=request_id, corr=corr, is_reverse=is_reverse,
@@ -2115,6 +2118,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                         deadline_event=deadline_tripped,
                     )
                 except _TarpitTimeoutError as te:
+                    _record_tarpit_timeout(te.elapsed_s)
                     self._send_tarpit_504(
                         log_url=log_url, method=method, client_ip=client_ip,
                         request_id=request_id, corr=corr, is_reverse=is_reverse,
@@ -2123,6 +2127,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     return
                 except Exception:
                     if deadline_tripped.is_set():
+                        _record_tarpit_timeout(time.monotonic() - req_t0)
                         self._send_tarpit_504(
                             log_url=log_url, method=method, client_ip=client_ip,
                             request_id=request_id, corr=corr, is_reverse=is_reverse,
@@ -2137,6 +2142,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                         pass
             except Exception as e:
                 if deadline_tripped.is_set() or isinstance(e, (TimeoutError, socket.timeout)):
+                    _record_tarpit_timeout(time.monotonic() - req_t0)
                     self._send_tarpit_504(
                         log_url=log_url, method=method, client_ip=client_ip,
                         request_id=request_id, corr=corr, is_reverse=is_reverse,
@@ -2302,12 +2308,11 @@ class ScannerHandler(BaseHTTPRequestHandler):
                         artifact_blocked = True
                         resp_body = art["modified_body"]
                         scan_bytes = resp_body
-                        if art.get("modified_headers") is not None:
-                            resp_headers = list(art["modified_headers"])
-                            if art.get("warning_header"):
-                                resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Warning", art["warning_header"])
-                        else:
-                            resp_headers = _minimal_blocked_headers(resp_headers)
+                        # Always strip Set-Cookie and attacker headers on blocked responses,
+                        # even if inline-pickle header sanitization also ran earlier!
+                        resp_headers = _minimal_blocked_headers(resp_headers)
+                        if art.get("warning_header"):
+                            resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Artifact-Warning", art["warning_header"])
                         resp_headers = _hdr_list_pop(resp_headers, "Content-Encoding")
                         resp_headers = _hdr_list_set(
                             resp_headers,
@@ -2419,6 +2424,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
 
         # Stage 1b: Body prompt-injection & Threat-Intel inspection (honors charset/BOMs,
         # full-body truncation flag, AND bounded text extracted from safe/sanitized archives!)
+        body_stripped = False
         if not artifact_blocked and _is_scannable(content_type, scan_bytes):
             try:
                 was_byte_truncated = len(scan_bytes) > MAX_SCAN_SIZE
@@ -2427,6 +2433,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     log({"type": "uninspectable_charset", "url": redact_url_for_log(log_url, max_len=512), "content_type": content_type[:120], **mode_meta})
                     resp_body = b"[CONTENT SCANNER: unrecognized Content-Type charset blocked under fail-closed policy.]"
                     resp_headers = _minimal_blocked_headers(resp_headers)
+                    body_stripped = True
                 else:
                     try:
                         verdict = evaluate_web_content(
@@ -2452,6 +2459,7 @@ class ScannerHandler(BaseHTTPRequestHandler):
                     threats = verdict.get("threat_types", [])
 
                     if action == "strip" and strip_enabled:
+                        body_stripped = True
                         resp_body = (
                             f"[CONTENT SCANNER: prompt injection detected "
                             f"(score={score}, threats={','.join(threats) or 'injection'}). Content removed.]"
@@ -2501,9 +2509,13 @@ class ScannerHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 log({"type": "scan_error", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
                 if fail_closed and strip_enabled:
+                    body_stripped = True
                     resp_body = b"[CONTENT SCANNER: inspection error under fail-closed policy. Content removed.]"
                     resp_headers = _minimal_blocked_headers(resp_headers)
-        elif not artifact_blocked and archive_text_sample:
+
+        # Stage 1c runs INDEPENDENTLY of Stage 1b so spoofed `Content-Type: text/plain`
+        # or HTML+ZIP polyglots can NEVER skip scanning extracted archive text!
+        if not artifact_blocked and not body_stripped and archive_text_sample:
             # Stage 1c: Bridge text extracted from safe/sanitized ZIP/TAR repo bundles
             # (AGENTS.md, CLAUDE.md, README.md, build/config files, source code) into Stage 1-3!
             try:

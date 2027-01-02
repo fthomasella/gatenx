@@ -292,8 +292,11 @@ def load_saved_settings(path: Path | None = None) -> dict[str, Any]:
                         # Keep valid http(s) routes while dropping poisoned entries
                         clean_routes = {}
                         for rk, rv in sv.items():
+                            ks = str(rk).strip()
+                            if not ks or ks == "default":
+                                continue
                             if _is_valid_http_url(str(rv)):
-                                clean_routes[str(rk).strip()] = str(rv).strip().rstrip("/")
+                                clean_routes[ks] = str(rv).strip().rstrip("/")
                         if clean_routes:
                             recovered["gateway"]["model_routes"].update(clean_routes)
         return recovered

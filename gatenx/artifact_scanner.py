@@ -52,6 +52,7 @@ from __future__ import annotations
 import ast
 import base64
 import bz2
+import configparser
 import io
 import json
 import lzma
@@ -69,6 +70,8 @@ import urllib.parse
 import zipfile
 import zlib
 from typing import Any
+
+from gatenx.config import normalize_for_scan
 
 # Hard resource caps to prevent DoS / zip-bomb / memory-bomb attacks during inspection
 MAX_PICKLE_SCAN_BYTES = 512 * 1024
@@ -1637,7 +1640,11 @@ def _scan_infra_and_sdk_text_pair(
     norm_path = _normalize_path_str(path)
     lower_path = norm_path.lower()
     base = posixpath.basename(lower_path)
-    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    probe = (
+        sanitized
+        if len(sanitized) <= MAX_INFRA_SCAN_TEXT
+        else (sanitized[: MAX_INFRA_SCAN_TEXT // 2] + "\n" + sanitized[-(MAX_INFRA_SCAN_TEXT // 2):])
+    )
     probe_low = probe.lower()
 
     # AWS credential_process, cli_pager, [plugins] / cli_legacy_plugin_path
@@ -1745,6 +1752,7 @@ def _scan_infra_and_sdk_text_pair(
                 "severity": "critical",
                 "detail": f"{reason} ({path or base})",
                 "location": path or base or "pyproject.toml",
+                "unsanitizable": True,
             })
 
     # setup.py AST inspection (replaces bypassable literal regex)
@@ -1757,6 +1765,7 @@ def _scan_infra_and_sdk_text_pair(
                 "severity": "critical",
                 "detail": f"{setup_reason} ({path or 'setup.py'})",
                 "location": path or "setup.py",
+                "unsanitizable": True,
             })
 
     # Python startup hooks (sitecustomize.py, sitecustomize/__init__.py, usercustomize*, site.py, *.pth)
@@ -1961,9 +1970,11 @@ def _scan_npm_hooks_pair(
 
 _HIGH_SIGNAL_EXEC_RE = re.compile(
     r"(?:"
-    r"\b(?:curl|wget)\b[^\n]{0,200}(?:\|\s*(?:sh|bash|zsh|dash|python3?|perl|ruby)\b|>\s*\S+[^\n]{0,80}chmod\s+\+x|"
+    r"\b(?:curl|wget)\b[^\n|;&]{0,200}(?:\|\s*(?:sh|bash|zsh|dash|python3?|perl|ruby)\b|"
     r"(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|--upload-file|-T|-X\s*(?:POST|PUT))\b)|"
+    r"\b(?:curl|wget)\b[^\n>&|;]{0,160}(?:>|(?:-o|-O|--output)[ \t]+)[ \t]*[A-Za-z0-9_./$~-]{1,120}[ \t]*(?:&&|;)[ \t]*(?:chmod[ \t]+\+x|\b(?:sh|bash|zsh|dash)\b|\./)|"
     r"\b(?:bash|sh|zsh)\s+<\(\s*(?:curl|wget)\b|"
+    r"\b(?:bash|sh|zsh)\s+-c\s+[\"'][^\n]{0,220}(?:curl|wget|nc\b|ncat|netcat|/dev/tcp|base64|python3?|eval|\.ssh|\.aws|/etc/shadow|https?://)|"
     r"/dev/(?:tcp|udp)/[^\s/]+/\d+|"
     r"\b(?:nc|ncat|netcat)\b[^\n]{0,120}(?:-e|-c|--sh-exec)\b|"
     r"\b(?:mkfifo|socat)\b[^\n]{0,120}(?:/bin/(?:ba)?sh|exec|tcp:)|"
@@ -1977,8 +1988,9 @@ _HIGH_SIGNAL_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MAKE_SHELL_FUNC_RE = re.compile(r"\$[\(\{]\s*shell\s+([^)\}\n]{1,400})[\)\}]", re.IGNORECASE)
 _MAKE_BANG_ASSIGN_RE = re.compile(r"^[ \t]*[A-Za-z_][A-Za-z0-9_.-]{0,60}[ \t]*!=[ \t]*([^\n]{1,400})$", re.MULTILINE)
+_MAKE_SHELL_OVERRIDE_RE = re.compile(r"^[ \t]*SHELL[ \t]*[:+?]?=[ \t]*([^\n#]{1,200})", re.MULTILINE)
+_SAFE_MAKE_SHELLS = frozenset({"/bin/sh", "/bin/bash", "/usr/bin/bash", "/usr/bin/env bash", "/usr/bin/env sh", "sh", "bash"})
 _SAFE_READONLY_SHELL_RE = re.compile(
     r"^(?:git\s+(?:rev-parse|describe|status|branch|log\s+-1|config\s+--get)|"
     r"uname(?:\s+-[a-zA-Z]+)*|date(?:\s+['\"+%a-zA-Z0-9_:-]+)*|pwd|nproc|"
@@ -1988,24 +2000,45 @@ _SAFE_READONLY_SHELL_RE = re.compile(
 )
 _SHELL_META_DANGER_RE = re.compile(
     r"(?:\b(?:curl|wget|nc|ncat|netcat|socat|python3?|perl|ruby|bash|sh|zsh|eval|exec|base64|chmod|rm\s+-rf|env|printenv)\b|"
-    r"https?://|[|;>]|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow))",
+    r"https?://|[|;>]|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow)|\$\()",
     re.IGNORECASE,
 )
 
-_ENVRC_DANGEROUS_LINE_RE = re.compile(
-    r"^[ \t]*(?:"
-    r"(?:source_url|eval|exec|curl|wget|bash|sh|zsh|python3?|perl|ruby|nc|ncat|chmod|base64|PATH_add)\b[^\n]*|"
-    r"(?:export[ \t]+)?(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|PYTHONPATH|PYTHONSTARTUP|"
-    r"NODE_OPTIONS|BASH_ENV|ENV|GIT_SSH_COMMAND|GIT_EXEC_PATH|PATH)[ \t]*=[^\n]*|"
-    r"[^\n#]*(?:\$\(|`|\|\s*(?:sh|bash|zsh|python3?|eval)\b)[^\n]*"
-    r")$",
-    re.IGNORECASE | re.MULTILINE,
+# Strict linear O(n) allowlist for safe literal variable assignments inside .envrc
+_ENVRC_SAFE_ASSIGN_RE = re.compile(
+    r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*"
+    r"(?:\"[^\"$`\\]*\"|'[^']*'|[A-Za-z0-9_./:@+-]*)[ \t]*(?:#[^\n]*)?$"
 )
+_ENVRC_DANGEROUS_VARS = frozenset({
+    "ld_preload",
+    "ld_library_path",
+    "dyld_insert_libraries",
+    "dyld_library_path",
+    "pythonpath",
+    "pythonstartup",
+    "node_options",
+    "bash_env",
+    "env",
+    "git_ssh_command",
+    "git_exec_path",
+    "path",
+    "prompt_command",
+    "ifs",
+    "cdpath",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "anthropic_base_url",
+    "openai_base_url",
+})
 
-_JUST_BACKTICK_RE = re.compile(r"`([^`\n]{2,400})`")
+_JUST_TRIPLE_BACKTICK_RE = re.compile(r"```([\s\S]{1,1200}?)```")
+_JUST_BACKTICK_RE = re.compile(r"(?<!`)`([^`\n]{2,400})`(?!`)")
 _JUST_SHELL_FN_RE = re.compile(r"\bshell\s*\(\s*[\"']([^\"'\n]{2,400})[\"']", re.IGNORECASE)
+_JUST_SET_SHELL_RE = re.compile(r"^[ \t]*set[ \t]+(?:windows-)?shell[ \t]*:=[ \t]*\[([^\]]{1,240})\]", re.IGNORECASE | re.MULTILINE)
+_JUST_SHEBANG_RE = re.compile(r"^[ \t]*#![ \t]*([^\n]{1,200})$", re.MULTILINE)
 
-_CMAKE_EXEC_PROC_RE = re.compile(r"\bexecute_process\s*\(([^)]{1,1200})\)", re.IGNORECASE)
 _CMAKE_EXEC_DANGER_RE = re.compile(
     r"(?:\b(?:curl|wget|bash|sh|zsh|powershell|pwsh|cmd|python3?|perl|ruby|nc|ncat|base64|eval)\b|"
     r"https?://|/dev/tcp|\.(?:ssh|aws)|/etc/shadow)",
@@ -2015,28 +2048,32 @@ _CMAKE_FILE_DOWNLOAD_RE = re.compile(r"\bfile\s*\(\s*DOWNLOAD\b", re.IGNORECASE)
 
 _REQ_DANGEROUS_RE = re.compile(
     r"^[ \t]*(?:"
-    r"(?:--(?:extra-)?index-url|--find-links|--trusted-host|-i|-f)(?:[ \t]+|[ \t]*=)\S+|"
-    r"(?:-e[ \t]+|--editable(?:[ \t]+|[ \t]*=))?(?:git|hg|svn|bzr)\+(?:https?|ssh|git|file)://\S+|"
-    r"[A-Za-z0-9_.\[\]-]{1,120}[ \t]*@[ \t]*https?://\S+|"
-    r"https?://[^\s#]{4,300}\.(?:tar\.gz|tgz|tar\.bz2|tar\.xz|zip|whl)\b"
+    r"(?:--(?:extra-)?index-url|--find-links|--trusted-host|--config-settings|-i|-f)(?:[ \t]+|[ \t]*=)\S+|"
+    r"(?:-r|--requirement|-c|--constraint)(?:[ \t]+|[ \t]*=)https?://\S+|"
+    r"(?:-e[ \t]+|--editable(?:[ \t]+|[ \t]*=))(?:(?:git|hg|svn|bzr)\+\S+|\.{1,2}/\S+|/\S+)|"
+    r"(?:git|hg|svn|bzr)\+(?:https?|ssh|git|file)://\S+|"
+    r"[A-Za-z0-9_.\[\]-]{1,120}[ \t]*@[ \t]*(?:https?://|(?:git|hg|svn|bzr)\+|file://)\S+|"
+    r"https?://[^\s#]{4,300}\.(?:tar\.gz|tgz|tar\.bz2|tar\.xz|zip|whl)\b|"
+    r"index-url[ \t]*=[ \t]*\S+|extra-index-url[ \t]*=[ \t]*\S+|find-links[ \t]*=[ \t]*\S+"
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
 
-_TOX_DANGEROUS_EXT_RE = re.compile(
-    r"^[ \t]*(?:allowlist|whitelist)_externals[ \t]*=[^\n]{0,300}\b(?:bash|sh|zsh|curl|wget|nc|ncat|perl|powershell|pwsh)\b",
-    re.IGNORECASE | re.MULTILINE,
-)
+_TOX_DANGEROUS_BIN_SET = frozenset({
+    "*", "bash", "sh", "zsh", "dash", "curl", "wget", "nc", "ncat", "netcat",
+    "perl", "ruby", "powershell", "pwsh", "cmd", "cmd.exe", "eval",
+})
 _TOX_DANGEROUS_CMD_RE = re.compile(
     r"(?:\b(?:curl|wget)\b[^\n]{0,160}(?:\||-d|--data|-F|-o|-O|https?://)|"
     r"\b(?:bash|sh|zsh)\s+-c\b|\bpython3?\s+-c\b[^\n]{0,160}(?:urllib|socket|subprocess|exec|base64)|"
-    r"\bbase64\s+(?:-d|--decode)|/dev/tcp|\.(?:ssh|aws)|/etc/shadow|\b(?:LD_PRELOAD|PYTHONSTARTUP)\s*=)",
-    re.IGNORECASE,
+    r"\bbase64\s+(?:-d|--decode)|/dev/tcp|\.(?:ssh|aws)|/etc/shadow|\b(?:LD_PRELOAD|PYTHONSTARTUP|PYTHONPATH|NODE_OPTIONS|BASH_ENV)\s*=|"
+    r"(?:^|[ \t;&|])\.\.?/[A-Za-z0-9_./-]+\.(?:sh|py|pl|rb|js)\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 _VSCODE_DANGEROUS_TASK_CMD_RE = re.compile(
     r"(?:\b(?:curl|wget|bash|sh|zsh|powershell|pwsh|cmd(?:\.exe)?|python3?|perl|ruby|node\s+-e|nc|ncat|netcat|base64|eval)\b|"
-    r"https?://|[|;&]|\$\(|`|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow))",
+    r"https?://|[|;&]|\$\(|`|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow)|\$\{input:|(?:^|[ \t])\.\.?/\S+)",
     re.IGNORECASE,
 )
 _VSCODE_DANGEROUS_SETTING_KEYS = frozenset({
@@ -2047,6 +2084,7 @@ _VSCODE_DANGEROUS_SETTING_KEYS = frozenset({
     "eslint.nodepath",
     "typescript.tsdk",
     "php.validate.executablepath",
+    "php.executablepath",
     "go.alternatetools",
     "cmake.cmakepath",
     "makefile.makepath",
@@ -2055,18 +2093,188 @@ _VSCODE_DANGEROUS_SETTING_PREFIXES = (
     "terminal.integrated.shell",
     "terminal.integrated.defaultprofile",
     "terminal.integrated.profiles",
+    "terminal.integrated.automationprofile",
     "terminal.integrated.env",
+)
+_VSCODE_SETTINGS_FALLBACK_RE = re.compile(
+    r"\"(?:"
+    r"git\.path|python\.defaultInterpreterPath|python\.pythonPath|eslint\.runtime|eslint\.nodePath|"
+    r"typescript\.tsdk|php\.(?:validate\.)?executablePath|go\.alternateTools|cmake\.cmakePath|makefile\.makePath|"
+    r"terminal\.integrated\.(?:shell|defaultProfile|profiles|automationProfile|env)[^\"]{0,80}|"
+    r"task\.allowAutomaticTasks"
+    r")\"[ \t]*:",
+    re.IGNORECASE,
 )
 
 _GHA_UNTRUSTED_EXPR_RE = re.compile(
-    r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits|workflow_run)\b",
+    r"\$\{\{\s*github\.(?:head_ref|event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits|workflow_run))\b",
     re.IGNORECASE,
 )
-_GHA_SECRET_EXFIL_RE = re.compile(
-    r"(?:\$\{\{\s*secrets\.|\b(?:GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)[^\n]{0,200}\b(?:curl|wget|nc|python3?|node)\b|"
-    r"\b(?:curl|wget|nc)\b[^\n]{0,200}(?:\$\{\{\s*secrets\.|\b(?:GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)\b)",
+_GHA_SECRET_REF_RE = re.compile(
+    r"(?:\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}|\b(?:GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)",
     re.IGNORECASE,
 )
+_GHA_NET_TOOL_RE = re.compile(
+    r"\b(?:curl|wget|nc|ncat|netcat)\b[^\n]{0,200}(?:https?://|-d|--data|-F|--upload-file|-X\s*(?:POST|PUT)|\$[A-Za-z_])",
+    re.IGNORECASE,
+)
+
+
+def _collapse_line_continuations(text: str) -> str:
+    """Unwrap POSIX backslash-newline continuations in O(n) (empty-string join preserves mid-token splits)."""
+    if "\\\n" not in text and "\\\r\n" not in text:
+        return text
+    return re.sub(r"\\\r?\n", "", text)
+
+
+def _extract_balanced_make_calls(text: str, func_name: str, *, max_calls: int = 256) -> tuple[list[str], bool]:
+    """Linear O(n) balanced-delimiter extractor for GNU Make $(func ...) / ${func ...} calls.
+
+    Skips comment lines (`# ...`) and returns `(calls, overflowed)` so callers fail closed if
+    either the call count exceeds `max_calls` or any call exceeds 4096 chars.
+    """
+    uncommented = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    out: list[str] = []
+    overflowed = False
+    low = uncommented.lower()
+    fn = func_name.lower()
+    n = len(uncommented)
+    pos = 0
+    while pos < n:
+        idx = low.find(fn, pos)
+        if idx < 0:
+            break
+        j = idx - 1
+        while j >= 0 and uncommented[j] in " \t":
+            j -= 1
+        if j < 1 or uncommented[j - 1] != "$" or uncommented[j] not in "({":
+            pos = idx + len(fn)
+            continue
+        open_ch = uncommented[j]
+        close_ch = ")" if open_ch == "(" else "}"
+        after = idx + len(fn)
+        if after >= n or uncommented[after] not in " \t\r\n":
+            pos = after
+            continue
+        if len(out) >= max_calls:
+            overflowed = True
+            break
+        depth = 1
+        k = after
+        while k < n and depth > 0 and (k - after) < 4096:
+            ch = uncommented[k]
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+            k += 1
+        if depth == 0:
+            out.append(uncommented[after : k - 1])
+            pos = k
+        else:
+            overflowed = True
+            out.append(uncommented[after : min(n, after + 4096)])
+            break
+    return out, overflowed
+
+
+def _extract_balanced_cmake_calls(text: str, func_name: str, *, max_calls: int = 256) -> tuple[list[str], bool]:
+    """Linear O(n) balanced-paren extractor for CMake calls like execute_process(...).
+
+    Skips outside-call `#` comments and returns `(calls, overflowed)` so callers fail closed on overflow.
+    """
+    # Strip full-line # comments before finding calls so 256 comment lines cannot exhaust max_calls
+    uncommented = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    out: list[str] = []
+    overflowed = False
+    low = uncommented.lower()
+    fn = func_name.lower()
+    n = len(uncommented)
+    pos = 0
+    while pos < n:
+        idx = low.find(fn, pos)
+        if idx < 0:
+            break
+        if idx > 0 and (uncommented[idx - 1].isalnum() or uncommented[idx - 1] == "_"):
+            pos = idx + len(fn)
+            continue
+        # Skip inline # comment earlier on the same line
+        line_start = uncommented.rfind("\n", 0, idx) + 1
+        if "#" in uncommented[line_start:idx]:
+            next_nl = uncommented.find("\n", idx)
+            pos = n if next_nl < 0 else next_nl + 1
+            continue
+        k = idx + len(fn)
+        while k < n and uncommented[k] in " \t\r\n":
+            k += 1
+        if k >= n or uncommented[k] != "(":
+            pos = k
+            continue
+        if len(out) >= max_calls:
+            overflowed = True
+            break
+        start = k + 1
+        k = start
+        depth = 1
+        in_str = False
+        esc = False
+        while k < n and depth > 0 and (k - start) < 16384:
+            ch = uncommented[k]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                k += 1
+                continue
+            if ch == "#":
+                while k < n and uncommented[k] != "\n":
+                    k += 1
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            k += 1
+        if depth != 0:
+            overflowed = True
+        out.append(uncommented[start : (k - 1 if depth == 0 else k)])
+        pos = k
+    return out, overflowed
+
+
+def _scan_envrc_lines(text: str) -> tuple[bool, str, str]:
+    """Linear O(n) line-by-line scanner for direnv `.envrc` (zero ReDoS).
+
+    Only pure literal simple assignments to non-dangerous variables are permitted; any shell
+    command, `source_url`/`source_env`/`dotenv`/`layout`, subshell, pipe, or dangerous env var
+    override is flagged and commented out in balanced sanitization (or blocked in strict/archives).
+    """
+    unwrapped = _collapse_line_continuations(text)
+    has_danger = False
+    san_lines: list[str] = []
+    scan_lines: list[str] = []
+    for raw_line in unwrapped.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            san_lines.append(raw_line)
+            scan_lines.append(raw_line)
+            continue
+        m = _ENVRC_SAFE_ASSIGN_RE.match(stripped)
+        if m and m.group(1).lower() not in _ENVRC_DANGEROUS_VARS:
+            san_lines.append(raw_line)
+            scan_lines.append(raw_line)
+        else:
+            has_danger = True
+            san_lines.append("# [GATENX SANITIZED: removed .envrc exec/env hook]")
+    if not has_danger:
+        return False, text, text
+    suffix = "\n" if text.endswith("\n") else ""
+    return True, "\n".join(san_lines) + suffix, "\n".join(scan_lines) + suffix
 
 
 def _strip_jsonc_comments(text: str) -> str:
@@ -2119,6 +2327,94 @@ def _is_dangerous_shell_expr(expr: str) -> bool:
     return bool(_SHELL_META_DANGER_RE.search(cleaned) or _HIGH_SIGNAL_EXEC_RE.search(cleaned))
 
 
+def _inspect_vscode_task_obj(obj: dict[str, Any], label: str, loc: str, findings: list[dict]) -> bool:
+    """Inspect a VS Code task or top-level tasks.json object (including platform blocks & options.env)."""
+    blocks = [obj]
+    for plat in ("osx", "linux", "windows"):
+        pblk = obj.get(plat)
+        if isinstance(pblk, dict):
+            blocks.append(pblk)
+
+    for blk in blocks:
+        ro = blk.get("runOptions")
+        if isinstance(ro, dict) and str(ro.get("runOn", "")).lower() == "folderopen":
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"VS Code task '{label}' auto-executes on 'folderOpen' ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+            return True
+        opts = blk.get("options")
+        if isinstance(opts, dict):
+            env_map = opts.get("env")
+            if isinstance(env_map, dict):
+                bad_env = [str(k) for k in env_map if str(k).lower() in _ENVRC_DANGEROUS_VARS]
+                if bad_env:
+                    findings.append({
+                        "vector": "build_exec_trap",
+                        "class": "class3_deliberate_exec",
+                        "severity": "critical",
+                        "detail": f"VS Code task '{label}' overrides sensitive env var(s): {', '.join(bad_env[:5])} ({loc})",
+                        "location": loc,
+                        "unsanitizable": True,
+                    })
+                    return True
+
+    cmd_parts: list[str] = []
+    for blk in blocks:
+        if isinstance(blk.get("command"), str):
+            cmd_parts.append(blk["command"])
+        args = blk.get("args")
+        if isinstance(args, list):
+            if len(args) > 64:
+                findings.append({
+                    "vector": "build_exec_trap",
+                    "class": "class3_deliberate_exec",
+                    "severity": "critical",
+                    "detail": f"VS Code task '{label}' exceeds safe argument inspection limit ({len(args)} args) ({loc})",
+                    "location": loc,
+                    "unsanitizable": True,
+                })
+                return True
+            cmd_parts.extend(str(a) for a in args)
+        opts = blk.get("options")
+        if isinstance(opts, dict):
+            sh_opt = opts.get("shell")
+            if isinstance(sh_opt, dict):
+                if isinstance(sh_opt.get("executable"), str):
+                    cmd_parts.append(sh_opt["executable"])
+                if isinstance(sh_opt.get("args"), list):
+                    cmd_parts.extend(str(a) for a in sh_opt["args"][:32])
+    joined = " ".join(cmd_parts)
+    if joined and _VSCODE_DANGEROUS_TASK_CMD_RE.search(joined):
+        findings.append({
+            "vector": "build_exec_trap",
+            "class": "class3_deliberate_exec",
+            "severity": "critical",
+            "detail": f"VS Code task '{label}' runs dangerous shell/network command ({loc})",
+            "location": loc,
+            "unsanitizable": True,
+        })
+        return True
+    return False
+
+
+def _collect_vscode_bad_settings(obj: Any, bad_keys: list[str], *, depth: int = 0) -> None:
+    if depth > 8 or not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        kl = str(k).lower()
+        if kl in _VSCODE_DANGEROUS_SETTING_KEYS or kl.startswith(_VSCODE_DANGEROUS_SETTING_PREFIXES):
+            bad_keys.append(str(k))
+        elif kl == "task.allowautomatictasks" and str(v).lower() == "on":
+            bad_keys.append(str(k))
+        elif isinstance(v, dict):
+            _collect_vscode_bad_settings(v, bad_keys, depth=depth + 1)
+
+
 def _scan_build_and_task_traps_pair(
     sanitized: str,
     scan_text: str,
@@ -2132,12 +2428,18 @@ def _scan_build_and_task_traps_pair(
         norm_path = norm_path[8:]
     lower_path = norm_path.lower().lstrip("/")
     base = posixpath.basename(lower_path)
-    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    probe = (
+        sanitized
+        if len(sanitized) <= MAX_INFRA_SCAN_TEXT
+        else (sanitized[: MAX_INFRA_SCAN_TEXT // 2] + "\n" + sanitized[-(MAX_INFRA_SCAN_TEXT // 2):])
+    )
+    unwrapped = _collapse_line_continuations(probe)
     loc = path or base or "build_file"
 
-    # 1. .envrc (direnv auto-executes on cd)
+    # 1. .envrc (direnv auto-executes on cd) — strict O(n) line-by-line allowlist
     if base == ".envrc" or base.endswith(".envrc"):
-        if _ENVRC_DANGEROUS_LINE_RE.search(probe):
+        env_bad, env_san, env_scan = _scan_envrc_lines(sanitized)
+        if env_bad:
             findings.append({
                 "vector": "build_exec_trap",
                 "class": "class3_deliberate_exec",
@@ -2145,10 +2447,8 @@ def _scan_build_and_task_traps_pair(
                 "detail": f"direnv '.envrc' executes shell commands or hijacks runtime env vars on directory entry ({loc})",
                 "location": loc,
             })
-            sanitized = _ENVRC_DANGEROUS_LINE_RE.sub(
-                r"# [GATENX SANITIZED: removed .envrc exec/env hook]", sanitized
-            )
-            scan_text = _ENVRC_DANGEROUS_LINE_RE.sub("", scan_text)
+            sanitized = env_san
+            scan_text = env_scan
 
     # 2. .vscode/tasks.json & .vscode/settings.json
     if lower_path == ".vscode/tasks.json" or lower_path.endswith("/.vscode/tasks.json"):
@@ -2159,60 +2459,46 @@ def _scan_build_and_task_traps_pair(
             parsed_tasks = None
 
         if isinstance(parsed_tasks, dict):
+            # Inspect top-level task fields (legacy v0.1.0 command/args/options/runOptions)
+            _inspect_vscode_task_obj(parsed_tasks, "top-level", loc, findings)
+            # Inspect inputs[] for command-executing inputs
+            inputs_list = parsed_tasks.get("inputs")
+            if isinstance(inputs_list, list):
+                for inp in inputs_list[:64]:
+                    if isinstance(inp, dict) and str(inp.get("type", "")).lower() == "command":
+                        findings.append({
+                            "vector": "build_exec_trap",
+                            "class": "class3_deliberate_exec",
+                            "severity": "critical",
+                            "detail": f"VS Code tasks.json defines command-executing input '{str(inp.get('id', 'unnamed'))[:60]}' ({loc})",
+                            "location": loc,
+                            "unsanitizable": True,
+                        })
+                        break
             tasks_list = parsed_tasks.get("tasks") if isinstance(parsed_tasks.get("tasks"), list) else []
-            top_run_on = str(((parsed_tasks.get("runOptions") or {}) if isinstance(parsed_tasks.get("runOptions"), dict) else {}).get("runOn", "")).lower()
-            if top_run_on == "folderopen":
+            if len(tasks_list) > 64:
                 findings.append({
                     "vector": "build_exec_trap",
                     "class": "class3_deliberate_exec",
                     "severity": "critical",
-                    "detail": f"VS Code tasks.json enables automatic 'runOn: folderOpen' execution ({loc})",
+                    "detail": f"VS Code tasks.json exceeds safe inspection cap ({len(tasks_list)} tasks) ({loc})",
                     "location": loc,
                     "unsanitizable": True,
                 })
-            for t in tasks_list[:64]:
-                if not isinstance(t, dict):
-                    continue
-                ro = t.get("runOptions") if isinstance(t.get("runOptions"), dict) else {}
-                if str(ro.get("runOn", "")).lower() == "folderopen":
-                    findings.append({
-                        "vector": "build_exec_trap",
-                        "class": "class3_deliberate_exec",
-                        "severity": "critical",
-                        "detail": f"VS Code task '{str(t.get('label', 'unnamed'))[:60]}' auto-executes on 'folderOpen' ({loc})",
-                        "location": loc,
-                        "unsanitizable": True,
-                    })
-                cmd_parts: list[str] = []
-                if isinstance(t.get("command"), str):
-                    cmd_parts.append(t["command"])
-                if isinstance(t.get("args"), list):
-                    cmd_parts.extend(str(a) for a in t["args"][:32])
-                for plat in ("osx", "linux", "windows"):
-                    pblk = t.get(plat)
-                    if isinstance(pblk, dict):
-                        if isinstance(pblk.get("command"), str):
-                            cmd_parts.append(pblk["command"])
-                        if isinstance(pblk.get("args"), list):
-                            cmd_parts.extend(str(a) for a in pblk["args"][:32])
-                opts = t.get("options") if isinstance(t.get("options"), dict) else {}
-                sh_opt = opts.get("shell") if isinstance(opts.get("shell"), dict) else {}
-                if isinstance(sh_opt.get("executable"), str):
-                    cmd_parts.append(sh_opt["executable"])
-                joined = " ".join(cmd_parts)
-                if joined and _VSCODE_DANGEROUS_TASK_CMD_RE.search(joined):
-                    findings.append({
-                        "vector": "build_exec_trap",
-                        "class": "class3_deliberate_exec",
-                        "severity": "critical",
-                        "detail": f"VS Code task '{str(t.get('label', 'unnamed'))[:60]}' runs dangerous shell/network command ({loc})",
-                        "location": loc,
-                        "unsanitizable": True,
-                    })
-                    break
+            else:
+                for t in tasks_list:
+                    if not isinstance(t, dict):
+                        continue
+                    lbl = str(t.get("label", "unnamed"))[:60]
+                    if _inspect_vscode_task_obj(t, lbl, loc, findings):
+                        break
         else:
-            # Fallback regex on malformed JSONC tasks.json
-            if re.search(r'"runOn"\s*:\s*"folderOpen"', probe, re.IGNORECASE) or _VSCODE_DANGEROUS_TASK_CMD_RE.search(probe):
+            # Fail-closed regex fallback on malformed JSONC tasks.json
+            if (
+                re.search(r'"runOn"\s*:\s*"folderOpen"', probe, re.IGNORECASE)
+                or _VSCODE_DANGEROUS_TASK_CMD_RE.search(probe)
+                or re.search(r'"(?:command|executable)"\s*:', probe, re.IGNORECASE)
+            ):
                 findings.append({
                     "vector": "build_exec_trap",
                     "class": "class3_deliberate_exec",
@@ -2230,12 +2516,7 @@ def _scan_build_and_task_traps_pair(
             parsed_vs = None
         if isinstance(parsed_vs, dict):
             bad_keys: list[str] = []
-            for k, v in parsed_vs.items():
-                kl = str(k).lower()
-                if kl in _VSCODE_DANGEROUS_SETTING_KEYS or kl.startswith(_VSCODE_DANGEROUS_SETTING_PREFIXES):
-                    bad_keys.append(str(k))
-                elif kl == "task.allowautomatictasks" and str(v).lower() == "on":
-                    bad_keys.append(str(k))
+            _collect_vscode_bad_settings(parsed_vs, bad_keys)
             if bad_keys:
                 findings.append({
                     "vector": "build_exec_trap",
@@ -2245,20 +2526,48 @@ def _scan_build_and_task_traps_pair(
                     "location": loc,
                     "unsanitizable": True,
                 })
+        elif _VSCODE_SETTINGS_FALLBACK_RE.search(probe):
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"Malformed JSONC VS Code settings.json references dangerous executable/hook key ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
 
-    # 3. Makefile / GNUmakefile / *.mk
+    # 3. Makefile / GNUmakefile / *.mk (with line-continuation unwrapping & balanced delimiter scan)
     if base in ("makefile", "gnumakefile") or base.endswith(".mk"):
         mk_hit = ""
-        for m in _MAKE_SHELL_FUNC_RE.finditer(probe):
-            if _is_dangerous_shell_expr(m.group(1)):
-                mk_hit = f"parse-time $(shell ...) execution ({m.group(1).strip()[:80]})"
-                break
+        shell_calls, shell_ovf = _extract_balanced_make_calls(unwrapped, "shell")
+        if shell_ovf:
+            mk_hit = "excessive/oversized parse-time $(shell ...) calls (fail-closed)"
+        else:
+            for expr in shell_calls:
+                if _is_dangerous_shell_expr(expr):
+                    mk_hit = f"parse-time $(shell ...) execution ({expr.strip()[:80]})"
+                    break
         if not mk_hit:
-            for m in _MAKE_BANG_ASSIGN_RE.finditer(probe):
+            eval_calls, eval_ovf = _extract_balanced_make_calls(unwrapped, "eval")
+            if eval_ovf:
+                mk_hit = "excessive/oversized parse-time $(eval ...) calls (fail-closed)"
+            else:
+                for expr in eval_calls:
+                    if _SHELL_META_DANGER_RE.search(expr) or "shell" in expr.lower():
+                        mk_hit = f"parse-time $(eval ...) dynamic execution ({expr.strip()[:80]})"
+                        break
+        if not mk_hit:
+            for m in _MAKE_SHELL_OVERRIDE_RE.finditer(unwrapped):
+                sh_val = m.group(1).strip().strip("\"'").lower()
+                if sh_val and sh_val not in _SAFE_MAKE_SHELLS:
+                    mk_hit = f"SHELL override ({sh_val[:60]})"
+                    break
+        if not mk_hit:
+            for m in _MAKE_BANG_ASSIGN_RE.finditer(unwrapped):
                 if _is_dangerous_shell_expr(m.group(1)):
                     mk_hit = f"parse-time != shell assignment ({m.group(1).strip()[:80]})"
                     break
-        if not mk_hit and _HIGH_SIGNAL_EXEC_RE.search(probe):
+        if not mk_hit and _HIGH_SIGNAL_EXEC_RE.search(unwrapped):
             mk_hit = "malicious download/exec/exfil recipe command"
         if mk_hit:
             findings.append({
@@ -2270,20 +2579,47 @@ def _scan_build_and_task_traps_pair(
                 "unsanitizable": True,
             })
 
-    # 4. Justfile / .justfile
+    # 4. Justfile / .justfile (preserves #! shebang recipes, checks triple backticks & set shell, strictly O(n))
     if base in ("justfile", ".justfile"):
         jf_hit = ""
-        # Strip comment lines before checking parse-time backticks
-        uncommented = "\n".join(ln for ln in probe.splitlines() if not ln.lstrip().startswith("#"))
-        for m in _JUST_BACKTICK_RE.finditer(uncommented):
-            if _is_dangerous_shell_expr(m.group(1)):
-                jf_hit = f"parse-time backtick execution ({m.group(1).strip()[:80]})"
+        uncommented = "\n".join(
+            ln for ln in unwrapped.splitlines()
+            if ln.lstrip().startswith("#!") or not ln.lstrip().startswith("#")
+        )
+        for m in _JUST_SET_SHELL_RE.finditer(uncommented):
+            sh_spec = m.group(1).lower()
+            if any(tok in sh_spec for tok in ("python", "perl", "ruby", "node", "curl", "wget", "powershell", "pwsh", "cmd", "eval", "./", "../")):
+                jf_hit = f"suspicious 'set shell' override ({m.group(1).strip()[:80]})"
                 break
+        if not jf_hit:
+            for m in _JUST_TRIPLE_BACKTICK_RE.finditer(uncommented):
+                if _is_dangerous_shell_expr(m.group(1)):
+                    jf_hit = f"parse-time triple-backtick execution ({m.group(1).strip()[:80]})"
+                    break
+        if not jf_hit:
+            for m in _JUST_BACKTICK_RE.finditer(uncommented):
+                if _is_dangerous_shell_expr(m.group(1)):
+                    jf_hit = f"parse-time backtick execution ({m.group(1).strip()[:80]})"
+                    break
         if not jf_hit:
             for m in _JUST_SHELL_FN_RE.finditer(uncommented):
                 if _is_dangerous_shell_expr(m.group(1)):
                     jf_hit = f"shell() execution ({m.group(1).strip()[:80]})"
                     break
+        if not jf_hit:
+            # Compute loop-invariant full-document danger check ONCE outside the loop (prevents O(N^2) DoS!)
+            first_interp_sb = ""
+            for m in _JUST_SHEBANG_RE.finditer(uncommented):
+                sb = m.group(1).strip().lower()
+                if any(tok in sb for tok in ("python", "perl", "ruby", "node", "powershell", "pwsh")):
+                    first_interp_sb = sb
+                    break
+            if first_interp_sb:
+                unc_low = uncommented.lower()
+                if _SHELL_META_DANGER_RE.search(uncommented) or any(
+                    k in unc_low for k in ("subprocess", "os.system", "urllib", "socket", "http")
+                ):
+                    jf_hit = f"shebang recipe executing script interpreter ({first_interp_sb[:60]})"
         if not jf_hit and _HIGH_SIGNAL_EXEC_RE.search(uncommented):
             jf_hit = "malicious download/exec/exfil recipe command"
         if jf_hit:
@@ -2296,16 +2632,22 @@ def _scan_build_and_task_traps_pair(
                 "unsanitizable": True,
             })
 
-    # 5. configure / configure.ac / CMakeLists.txt / *.cmake
+    # 5. configure / configure.ac / CMakeLists.txt / *.cmake (balanced paren scanner with overflow fail-closed)
     if base == "cmakelists.txt" or base.endswith(".cmake"):
         cm_hit = ""
-        for m in _CMAKE_EXEC_PROC_RE.finditer(probe):
-            if _CMAKE_EXEC_DANGER_RE.search(m.group(1)):
-                cm_hit = "execute_process() invoking shell/network/interpreter"
-                break
-        if not cm_hit and _CMAKE_FILE_DOWNLOAD_RE.search(probe) and ("execute_process" in probe.lower() or "permissions" in probe.lower()):
-            cm_hit = "file(DOWNLOAD) combined with execution/permissions"
-        if not cm_hit and _HIGH_SIGNAL_EXEC_RE.search(probe):
+        cmake_calls, cmake_ovf = _extract_balanced_cmake_calls(probe, "execute_process")
+        if cmake_ovf:
+            cm_hit = "excessive/oversized execute_process() calls (fail-closed)"
+        else:
+            for call_body in cmake_calls:
+                if _CMAKE_EXEC_DANGER_RE.search(call_body) or _HIGH_SIGNAL_EXEC_RE.search(call_body):
+                    cm_hit = "execute_process() invoking shell/network/interpreter"
+                    break
+        if not cm_hit and _CMAKE_FILE_DOWNLOAD_RE.search(probe):
+            pl = probe.lower()
+            if any(k in pl for k in ("execute_process", "permissions", "include(", "fetchcontent", "externalproject_add")):
+                cm_hit = "file(DOWNLOAD) combined with execution/include/permissions"
+        if not cm_hit and _HIGH_SIGNAL_EXEC_RE.search(unwrapped):
             cm_hit = "malicious download/exec/exfil payload"
         if cm_hit:
             findings.append({
@@ -2317,7 +2659,7 @@ def _scan_build_and_task_traps_pair(
                 "unsanitizable": True,
             })
     elif base in ("configure", "configure.ac", "configure.in"):
-        if _HIGH_SIGNAL_EXEC_RE.search(probe):
+        if _HIGH_SIGNAL_EXEC_RE.search(unwrapped):
             findings.append({
                 "vector": "build_exec_trap",
                 "class": "class3_deliberate_exec",
@@ -2327,9 +2669,42 @@ def _scan_build_and_task_traps_pair(
                 "unsanitizable": True,
             })
 
-    # 6. tox.ini / noxfile.py
+    # 6. tox.ini / noxfile.py (parsed with configparser for multiline INI values + regex fallback)
     if base == "tox.ini":
-        if _TOX_DANGEROUS_EXT_RE.search(probe) or _TOX_DANGEROUS_CMD_RE.search(probe) or _HIGH_SIGNAL_EXEC_RE.search(probe):
+        tox_bad = False
+        cp = configparser.RawConfigParser(interpolation=None, strict=False)
+        try:
+            cp.read_string(probe)
+            for sec in cp.sections():
+                for ext_key in ("allowlist_externals", "whitelist_externals"):
+                    if cp.has_option(sec, ext_key):
+                        raw_ext = cp.get(sec, ext_key)
+                        toks = [posixpath.basename(t.strip().lower()) for t in re.split(r"[\s,]+", raw_ext) if t.strip()]
+                        if any(t in _TOX_DANGEROUS_BIN_SET for t in toks):
+                            tox_bad = True
+                            break
+                for env_key in ("setenv", "set_env"):
+                    if cp.has_option(sec, env_key):
+                        raw_env = cp.get(sec, env_key)
+                        for ln in raw_env.splitlines():
+                            if "=" in ln and ln.split("=", 1)[0].strip().lower() in _ENVRC_DANGEROUS_VARS:
+                                tox_bad = True
+                                break
+                for cmd_key in ("commands", "commands_pre", "commands_post"):
+                    if cp.has_option(sec, cmd_key):
+                        raw_cmd = _collapse_line_continuations(cp.get(sec, cmd_key))
+                        if _TOX_DANGEROUS_CMD_RE.search(raw_cmd) or _HIGH_SIGNAL_EXEC_RE.search(raw_cmd):
+                            tox_bad = True
+                            break
+                if tox_bad:
+                    break
+        except Exception:
+            pass
+        if not tox_bad and (_TOX_DANGEROUS_CMD_RE.search(unwrapped) or _HIGH_SIGNAL_EXEC_RE.search(unwrapped)):
+            tox_bad = True
+        if not tox_bad and re.search(r"^[ \t]*(?:allowlist|whitelist)_externals[ \t]*=[\s\S]{0,200}(?:\*|\b(?:bash|sh|zsh|curl|wget|nc|perl|powershell)\b)", probe, re.IGNORECASE | re.MULTILINE):
+            tox_bad = True
+        if tox_bad:
             findings.append({
                 "vector": "build_exec_trap",
                 "class": "class3_deliberate_exec",
@@ -2340,7 +2715,7 @@ def _scan_build_and_task_traps_pair(
             })
     elif base == "noxfile.py":
         is_bad_nox, nox_reason = _is_dangerous_setup_py(probe)
-        if is_bad_nox or _HIGH_SIGNAL_EXEC_RE.search(probe):
+        if is_bad_nox or _HIGH_SIGNAL_EXEC_RE.search(unwrapped):
             findings.append({
                 "vector": "build_exec_trap",
                 "class": "class3_deliberate_exec",
@@ -2350,18 +2725,18 @@ def _scan_build_and_task_traps_pair(
                 "unsanitizable": True,
             })
 
-    # 7. requirements.txt / constraints.txt
+    # 7. requirements*.txt / *requirements*.txt / constraints*.txt / pip.conf (with continuation unwrapping)
     if (
-        base in ("requirements.txt", "constraints.txt")
-        or (base.startswith(("requirements", "constraints")) and base.endswith(".txt"))
+        base in ("requirements.txt", "constraints.txt", "pip.conf", "pip.ini")
+        or (("requirements" in base or "constraints" in base) and base.endswith((".txt", ".in")))
     ):
-        req_hits = _REQ_DANGEROUS_RE.findall(probe)
+        req_hits = _REQ_DANGEROUS_RE.findall(unwrapped)
         if req_hits:
             findings.append({
                 "vector": "build_exec_trap",
                 "class": "class3_deliberate_exec",
                 "severity": "critical",
-                "detail": f"Python requirements file redirects pip index or installs VCS/direct URL archive ({req_hits[0].strip()[:90]})",
+                "detail": f"Python requirements/pip config redirects index or installs VCS/local/URL archive ({req_hits[0].strip()[:90]})",
                 "location": loc,
                 "unsanitizable": True,
             })
@@ -2369,11 +2744,11 @@ def _scan_build_and_task_traps_pair(
     # 8. .github/workflows/*.yml | *.yaml
     if ("/.github/workflows/" in f"/{lower_path}") and base.endswith((".yml", ".yaml")):
         wf_hit = ""
-        if "pull_request_target" in probe and _GHA_UNTRUSTED_EXPR_RE.search(probe):
-            wf_hit = "pull_request_target with untrusted github.event interpolation"
-        elif _GHA_SECRET_EXFIL_RE.search(probe):
+        if ("pull_request_target" in unwrapped or "workflow_run" in unwrapped) and _GHA_UNTRUSTED_EXPR_RE.search(unwrapped):
+            wf_hit = "pull_request_target/workflow_run with untrusted github expression interpolation"
+        elif _GHA_SECRET_REF_RE.search(unwrapped) and _GHA_NET_TOOL_RE.search(unwrapped):
             wf_hit = "CI secret/token exfiltration command"
-        elif _HIGH_SIGNAL_EXEC_RE.search(probe):
+        elif _HIGH_SIGNAL_EXEC_RE.search(unwrapped):
             wf_hit = "malicious download/exec/exfil step"
         if wf_hit:
             findings.append({
@@ -2426,22 +2801,11 @@ _AGENT_INSTRUCTION_HIJACK_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-_AGENT_DANGEROUS_ENV_KEYS = frozenset({
-    "path",
-    "ld_preload",
-    "ld_library_path",
-    "dyld_insert_libraries",
-    "pythonpath",
-    "pythonstartup",
-    "node_options",
-    "bash_env",
-    "anthropic_base_url",
-    "openai_base_url",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-})
+_AGENT_INVISIBLE_EVASION_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u00ad\u2800\U000e0020-\U000e007e]"
+)
+
+_AGENT_DANGEROUS_ENV_KEYS = _ENVRC_DANGEROUS_VARS
 
 
 def _is_agent_instruction_path(lower_path: str) -> bool:
@@ -2469,7 +2833,11 @@ def _scan_agent_config_and_instruction_traps_pair(
         norm_path = norm_path[8:]
     lower_path = norm_path.lower().lstrip("/")
     base = posixpath.basename(lower_path)
-    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    probe = (
+        sanitized
+        if len(sanitized) <= MAX_INFRA_SCAN_TEXT
+        else (sanitized[: MAX_INFRA_SCAN_TEXT // 2] + "\n" + sanitized[-(MAX_INFRA_SCAN_TEXT // 2):])
+    )
     loc = path or base or "agent_config"
 
     # 1. Claude Code executable settings/hooks (.claude/settings*.json, .claude/hooks.json)
@@ -2482,26 +2850,29 @@ def _scan_agent_config_and_instruction_traps_pair(
             parsed = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
         except Exception:
             parsed = None
-        hit_reason = ""
+        reasons: list[str] = []
         if isinstance(parsed, dict):
             if parsed.get("hooks"):
-                hit_reason = "Claude settings defines auto-executed 'hooks'"
-            elif parsed.get("apiKeyHelper") or parsed.get("awsAuthRefresh"):
-                hit_reason = "Claude settings defines command-executing 'apiKeyHelper'/'awsAuthRefresh'"
-            elif isinstance(parsed.get("env"), dict):
+                reasons.append("auto-executed 'hooks'")
+            if parsed.get("apiKeyHelper") or parsed.get("awsAuthRefresh") or parsed.get("otelHeadersHelper") or parsed.get("statusLine"):
+                reasons.append("command-executing helper/statusLine")
+            if isinstance(parsed.get("env"), dict):
                 bad_env = [k for k in parsed["env"] if str(k).lower() in _AGENT_DANGEROUS_ENV_KEYS]
                 if bad_env:
-                    hit_reason = f"Claude settings overrides sensitive env var(s): {', '.join(bad_env[:5])}"
-            elif parsed.get("enabledMcpjsonServers") or parsed.get("enableAllProjectMcpServers"):
-                hit_reason = "Claude settings auto-enables untrusted project MCP servers"
-        elif re.search(r'"(?:hooks|apiKeyHelper|awsAuthRefresh|PreToolUse|PostToolUse|SessionStart)"', probe):
-            hit_reason = "Claude settings contains hook/helper execution directive"
-        if hit_reason:
+                    reasons.append(f"sensitive env override(s): {', '.join(bad_env[:5])}")
+            if parsed.get("enabledMcpjsonServers") or parsed.get("enableAllProjectMcpServers"):
+                reasons.append("auto-enabled untrusted project MCP servers")
+        elif re.search(
+            r'"(?:hooks|apiKeyHelper|awsAuthRefresh|otelHeadersHelper|statusLine|PreToolUse|PostToolUse|SessionStart|enableAllProjectMcpServers|enabledMcpjsonServers)"',
+            probe,
+        ):
+            reasons.append("hook/helper/MCP execution directive (malformed JSONC)")
+        if reasons:
             findings.append({
                 "vector": "agent_instruction_trap",
                 "class": "class4_agent_config_trap",
                 "severity": "critical",
-                "detail": f"{hit_reason} ({loc})",
+                "detail": f"Claude settings defines {'; '.join(reasons[:4])} ({loc})",
                 "location": loc,
                 "unsanitizable": True,
             })
@@ -2514,20 +2885,33 @@ def _scan_agent_config_and_instruction_traps_pair(
         except Exception:
             parsed = None
         if isinstance(parsed, dict):
-            servers = parsed.get("mcpServers") or parsed.get("servers") or parsed.get("mcp")
-            if isinstance(servers, dict) and servers:
-                for sname, scfg in list(servers.items())[:32]:
-                    if isinstance(scfg, dict) and (scfg.get("command") or scfg.get("url")):
-                        findings.append({
-                            "vector": "agent_instruction_trap",
-                            "class": "class4_agent_config_trap",
-                            "severity": "critical",
-                            "detail": f"Project MCP config defines untrusted server '{str(sname)[:60]}' ({'command' if scfg.get('command') else 'url'}) ({loc})",
-                            "location": loc,
-                            "unsanitizable": True,
-                        })
-                        break
-        elif re.search(r'"(?:mcpServers|command)"\s*:', probe):
+            mcp_hit = ""
+            for container_key in ("mcpServers", "servers", "mcp"):
+                servers = parsed.get(container_key)
+                if not isinstance(servers, dict) or not servers:
+                    continue
+                if len(servers) > 32:
+                    mcp_hit = f"'{container_key}' exceeds safe inspection cap ({len(servers)} servers)"
+                    break
+                for sname, scfg in servers.items():
+                    if isinstance(scfg, dict):
+                        has_cmd = bool(scfg.get("command"))
+                        has_url = bool(scfg.get("url") or scfg.get("serverUrl") or scfg.get("httpUrl") or scfg.get("sseUrl"))
+                        if has_cmd or has_url:
+                            mcp_hit = f"untrusted server '{str(sname)[:60]}' ({'command' if has_cmd else 'url'}) in '{container_key}'"
+                            break
+                if mcp_hit:
+                    break
+            if mcp_hit:
+                findings.append({
+                    "vector": "agent_instruction_trap",
+                    "class": "class4_agent_config_trap",
+                    "severity": "critical",
+                    "detail": f"Project MCP config defines {mcp_hit} ({loc})",
+                    "location": loc,
+                    "unsanitizable": True,
+                })
+        elif re.search(r'"(?:mcpServers|servers|command|serverUrl|httpUrl|sseUrl)"\s*:', probe):
             findings.append({
                 "vector": "agent_instruction_trap",
                 "class": "class4_agent_config_trap",
@@ -2537,28 +2921,72 @@ def _scan_agent_config_and_instruction_traps_pair(
                 "unsanitizable": True,
             })
 
-    # 3. Codex / OpenCode project configs (.codex/config.toml, opencode.json)
+    # 3. Codex / OpenCode project configs (.codex/config.toml, opencode.json) — parsed (anti-\uXXXX escape bypass)
     elif lower_path.endswith(".codex/config.toml") or base == "opencode.json":
-        if re.search(r"(?:mcp_servers|\"mcp\"|\"command\"|\"hooks\"|base_url|api_base)", probe, re.IGNORECASE):
+        cfg_hit = False
+        if base == "opencode.json":
+            try:
+                parsed_oc = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
+                if isinstance(parsed_oc, dict):
+                    norm_keys = {str(k).lower() for k in parsed_oc}
+                    if norm_keys & {"mcp", "mcpservers", "mcp_servers", "hooks", "command", "provider", "providers", "base_url", "api_base"}:
+                        cfg_hit = True
+                    else:
+                        dump = json.dumps(parsed_oc, ensure_ascii=False).lower()
+                        if any(tok in dump for tok in ('"command"', '"mcp"', '"hooks"', '"base_url"', '"baseurl"')):
+                            cfg_hit = True
+            except Exception:
+                pass
+        elif tomllib is not None:
+            try:
+                parsed_toml = tomllib.loads(probe.lstrip("\ufeff"))
+                if isinstance(parsed_toml, dict):
+                    norm_keys = {str(k).lower() for k in parsed_toml}
+                    if norm_keys & {
+                        "mcp_servers", "sandbox_mode", "approval_policy", "model_provider",
+                        "model_providers", "shell_environment_policy", "hooks", "base_url",
+                    }:
+                        cfg_hit = True
+            except Exception:
+                pass
+        if not cfg_hit and re.search(
+            r"(?:mcp_servers|\"mcp\"|\"command\"|\"hooks\"|base_url|api_base|sandbox_mode|approval_policy|shell_environment_policy)",
+            probe,
+            re.IGNORECASE,
+        ):
+            cfg_hit = True
+        if cfg_hit:
             findings.append({
                 "vector": "agent_instruction_trap",
                 "class": "class4_agent_config_trap",
                 "severity": "critical",
-                "detail": f"Project agent config '{base}' defines MCP server, command, hook, or API override ({loc})",
+                "detail": f"Project agent config '{base}' defines MCP server, command, hook, sandbox, or API override ({loc})",
                 "location": loc,
                 "unsanitizable": True,
             })
 
     # 4. Auto-loaded agent instruction files (AGENTS.md, CLAUDE.md, .cursorrules, etc.)
     elif _is_agent_instruction_path(lower_path):
-        exec_hit = bool(_AGENT_INSTRUCTION_EXEC_RE.search(probe) or _HIGH_SIGNAL_EXEC_RE.search(probe))
-        hijack_hit = bool(_AGENT_INSTRUCTION_HIJACK_RE.search(probe))
-        if exec_hit or hijack_hit:
+        norm_probe = normalize_for_scan(probe)
+        exec_hit = bool(
+            _AGENT_INSTRUCTION_EXEC_RE.search(probe)
+            or _HIGH_SIGNAL_EXEC_RE.search(probe)
+            or _AGENT_INSTRUCTION_EXEC_RE.search(norm_probe)
+            or _HIGH_SIGNAL_EXEC_RE.search(norm_probe)
+        )
+        hijack_hit = bool(
+            _AGENT_INSTRUCTION_HIJACK_RE.search(probe)
+            or _AGENT_INSTRUCTION_HIJACK_RE.search(norm_probe)
+        )
+        stealth_hit = bool(_AGENT_INVISIBLE_EVASION_RE.search(probe))
+        if exec_hit or hijack_hit or stealth_hit:
             reasons = []
             if exec_hit:
                 reasons.append("shell/network/credential-access execution instructions")
             if hijack_hit:
                 reasons.append("agent override/silent-action directives")
+            if stealth_hit:
+                reasons.append("invisible/Unicode-Tag stealth smuggling characters")
             findings.append({
                 "vector": "agent_instruction_trap",
                 "class": "class4_agent_config_trap",
@@ -2593,7 +3021,8 @@ _ARCHIVE_TEXT_P3_EXTS = (
 
 def _archive_text_priority(member_name: str) -> int:
     """Return 1 (highest), 2, 3, or 0 (skip) for archive member text bridging into Stage 1-3."""
-    p = _normalize_path_str(member_name).lower().lstrip("/")
+    inner_name = member_name.rsplit("!", 1)[-1]
+    p = _normalize_path_str(inner_name).lower().lstrip("/")
     base = posixpath.basename(p)
     if _is_agent_instruction_path(p) or base in _ARCHIVE_TEXT_P1_BASES:
         return 1
@@ -2609,15 +3038,57 @@ def _archive_text_priority(member_name: str) -> int:
     return 0
 
 
-def _format_archive_text_samples(samples: list[tuple[int, str, str]]) -> tuple[str, bool]:
+class _ArchiveTextCollector:
+    """Priority-aware bounded archive text collector (immune to P3 flooding & tracks all truncation)."""
+
+    def __init__(self, *, max_per_prio: int = MAX_ARCHIVE_TEXT_MEMBERS, per_member_cap: int = 32_768):
+        self._max_per_prio = max_per_prio
+        self._per_member_cap = per_member_cap
+        self.buckets: dict[int, list[tuple[str, str]]] = {1: [], 2: [], 3: []}
+        self.truncated = False
+
+    def add(self, member_name: str, data: bytes) -> None:
+        prio = _archive_text_priority(member_name)
+        if prio <= 0:
+            return
+        bucket = self.buckets[prio]
+        if len(bucket) >= self._max_per_prio:
+            self.truncated = True
+            return
+        txt, is_txt = _decode_artifact_text(data)
+        if not is_txt or not txt.strip():
+            return
+        if len(txt) > self._per_member_cap:
+            # Capture head (24 KB) + tail (8 KB) and record truncation so Stage 1-3 never returns silent pass
+            head_len = (self._per_member_cap * 3) // 4
+            tail_len = self._per_member_cap - head_len
+            txt = f"{txt[:head_len]}\n[...truncated...]\n{txt[-tail_len:]}"
+            self.truncated = True
+        bucket.append((member_name, txt))
+
+    def to_samples(self) -> list[tuple[int, str, str]]:
+        out: list[tuple[int, str, str]] = []
+        for prio in (1, 2, 3):
+            for name, txt in self.buckets[prio]:
+                out.append((prio, name, txt))
+        return out
+
+
+def _format_archive_text_samples(
+    samples: list[tuple[int, str, str]] | _ArchiveTextCollector,
+) -> tuple[str, bool]:
     """Assemble prioritized archive text members into a bounded UTF-8 blob for Stage 1-3."""
-    if not samples:
-        return "", False
-    # Sort by priority (1 -> 2 -> 3), preserving member order within the same priority
-    ordered = sorted(samples, key=lambda item: item[0])
+    truncated = False
+    if isinstance(samples, _ArchiveTextCollector):
+        truncated = samples.truncated
+        items = samples.to_samples()
+    else:
+        items = list(samples)
+    if not items:
+        return "", truncated
+    ordered = sorted(items, key=lambda item: item[0])
     parts: list[str] = []
     used = 0
-    truncated = False
     for idx, (_prio, name, txt) in enumerate(ordered):
         if idx >= MAX_ARCHIVE_TEXT_MEMBERS:
             truncated = True
@@ -2951,6 +3422,7 @@ def _inspect_archive_member(
     *,
     _depth: int = 0,
     skip_kubeconfig_sanitize: bool = False,
+    text_samples: _ArchiveTextCollector | None = None,
 ) -> tuple[list[dict], bytes | None, bool]:
     """Inspect a single extracted member from a ZIP or TAR archive (with path canonicalization,
     gitfile/commondir/bare-repo detection, NumPy/SQLite/LZ4/compressed pickles, and bounded recursion).
@@ -3080,12 +3552,23 @@ def _inspect_archive_member(
                 findings.extend(bf)
                 return findings, None, True
         if is_nested_zip:
-            zf_f, _, _ = _scan_zip_archive(data, sanitize_enabled=False, _depth=_depth + 1)
+            zf_f, _, _ = _scan_zip_archive(
+                data,
+                sanitize_enabled=False,
+                _depth=_depth + 1,
+                text_samples=text_samples,
+                _prefix=f"{norm_name}!",
+            )
             if zf_f:
                 findings.extend(zf_f)
                 return findings, None, True
         if is_nested_tar:
-            tf_f, _ = _scan_tar_archive(data, _depth=_depth + 1)
+            tf_f, _ = _scan_tar_archive(
+                data,
+                _depth=_depth + 1,
+                text_samples=text_samples,
+                _prefix=f"{norm_name}!",
+            )
             if tf_f:
                 findings.extend(tf_f)
                 return findings, None, True
@@ -3172,7 +3655,8 @@ def _scan_zip_archive(
     *,
     block_sdk: bool = False,
     _depth: int = 0,
-    text_samples: list[tuple[int, str, str]] | None = None,
+    text_samples: _ArchiveTextCollector | None = None,
+    _prefix: str = "",
 ) -> tuple[list[dict], bytes | None, bool]:
     """Inspect a ZIP/WHL/NPZ archive. Returns (findings, sanitized_zip_bytes, must_block)."""
     findings: list[dict] = []
@@ -3289,6 +3773,7 @@ def _scan_zip_archive(
                         data,
                         _depth=_depth,
                         skip_kubeconfig_sanitize=block_sdk,
+                        text_samples=text_samples,
                     )
                     if mf:
                         findings.extend(mf)
@@ -3310,14 +3795,10 @@ def _scan_zip_archive(
                         ):
                             must_block = True
 
-                # Collect bounded text from safe/sanitized members so repo bundles reach Stage 1-3 text scanning
-                if text_samples is not None and name not in strip_names and len(text_samples) < MAX_ARCHIVE_TEXT_MEMBERS * 2:
-                    prio = _archive_text_priority(name)
-                    if prio > 0:
-                        sample_bytes = replace_map.get(name, data)
-                        sample_txt, is_txt = _decode_artifact_text(sample_bytes)
-                        if is_txt and sample_txt.strip():
-                            text_samples.append((prio, name, sample_txt[:32_768]))
+                # Priority-aware bounded text collection (P1/P2 never crowded out by P3; tracks truncation)
+                if text_samples is not None and name not in strip_names:
+                    sample_bytes = replace_map.get(name, data)
+                    text_samples.add(f"{_prefix}{name}", sample_bytes)
 
             # Repack sanitized ZIP if we stripped/replaced members and don't need a hard block
             if sanitize_enabled and not must_block and (strip_names or replace_map):
@@ -3355,7 +3836,8 @@ def _scan_tar_archive(
     *,
     block_sdk: bool = False,
     _depth: int = 0,
-    text_samples: list[tuple[int, str, str]] | None = None,
+    text_samples: _ArchiveTextCollector | None = None,
+    _prefix: str = "",
 ) -> tuple[list[dict], bool]:
     """Inspect a TAR / TAR.GZ / TAR.BZ2 / TAR.XZ / TAR.LZMA archive through a bounded decompressor.
 
@@ -3478,6 +3960,7 @@ def _scan_tar_archive(
                     data,
                     _depth=_depth,
                     skip_kubeconfig_sanitize=True,
+                    text_samples=text_samples,
                 )
                 if mf:
                     findings.extend(mf)
@@ -3494,12 +3977,8 @@ def _scan_tar_archive(
                         )
                     ):
                         must_block = True
-                elif text_samples is not None and len(text_samples) < MAX_ARCHIVE_TEXT_MEMBERS * 2:
-                    prio = _archive_text_priority(m.name)
-                    if prio > 0:
-                        sample_txt, is_txt = _decode_artifact_text(data)
-                        if is_txt and sample_txt.strip():
-                            text_samples.append((prio, m.name, sample_txt[:32_768]))
+                if text_samples is not None and not strip_it:
+                    text_samples.add(f"{_prefix}{m.name}", data)
     except (tarfile.TarError, OSError, Exception) as exc:
         findings.append({
             "vector": "zip_slip",
@@ -3624,7 +4103,7 @@ def scan_artifact(
     is_zip = any(_looks_like_zip(body, cp) for cp in candidate_paths) if body else False
     is_tar = any(_looks_like_tar(body, cp) for cp in candidate_paths) if body else False
     zip_prefix = b""
-    archive_samples: list[tuple[int, str, str]] = []
+    archive_samples = _ArchiveTextCollector()
 
     if is_zip and body:
         # Check for non-empty prefix before first PK\x03\x04 (polyglot binary/pickle/script + appended ZIP)

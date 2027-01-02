@@ -315,7 +315,9 @@ def _extract_response_text(raw_bytes: bytes, content_type: str) -> str:
                 _collect_from_event(ev, delta_out, struct_out, streaming=True)
         if parsed_any:
             return _join_extracted_parts(delta_out, struct_out)
-        return text[:8000]
+        # Preserve the full bounded buffer (capped at ResponseAuditor._max_bytes=131072)
+        # so truncated head/tail slices of >128 KB non-streaming JSON responses are fully audited!
+        return text
 
     if not isinstance(obj, dict):
         return ""
@@ -682,15 +684,91 @@ class RateLimiter:
 class SessionBudgetGuard:
     """Thread-safe bounded sliding-window request & token budget guard (Anti-Denial-of-Wallet)."""
 
-    def __init__(self, window_secs: float = 3600.0, max_buckets: int = 4096):
+    def __init__(self, window_secs: float = 3600.0, max_buckets: int = 4096, max_buckets_per_prefix: int = 256):
         self._window = max(1.0, float(window_secs))
         self._max_buckets = max(16, int(max_buckets))
+        self._max_per_prefix = max(4, min(self._max_buckets, int(max_buckets_per_prefix)))
         self._lock = threading.Lock()
-        self._buckets: OrderedDict[str, deque[tuple[float, int]]] = OrderedDict()
+        self._buckets: OrderedDict[str, dict[int, list[int]]] = OrderedDict()
+        self._last_prune_ts = 0.0
 
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._last_prune_ts = 0.0
+
+    @staticmethod
+    def _key_prefix(clean_key: str) -> str:
+        return clean_key.split(":", 1)[0] if ":" in clean_key else ""
+
+    def _prune_expired_buckets_locked(self, cutoff: float, ts: float) -> None:
+        if (ts - self._last_prune_ts) < 1.0:
+            return
+        self._last_prune_ts = ts
+        slot_cutoff = int(cutoff // 60)
+        for bk in list(self._buckets.keys()):
+            slots = self._buckets[bk]
+            for sk in [k for k in slots if k <= slot_cutoff]:
+                del slots[sk]
+            if not slots:
+                del self._buckets[bk]
+
+    def _can_allocate_bucket_locked(self, clean_key: str, cutoff: float, ts: float) -> bool:
+        pref = self._key_prefix(clean_key)
+        if pref:
+            pref_count = sum(1 for k in self._buckets if self._key_prefix(k) == pref)
+            if pref_count >= self._max_per_prefix:
+                self._prune_expired_buckets_locked(cutoff, ts)
+                pref_count = sum(1 for k in self._buckets if self._key_prefix(k) == pref)
+                if pref_count >= self._max_per_prefix:
+                    return False
+        if len(self._buckets) >= self._max_buckets:
+            self._prune_expired_buckets_locked(cutoff, ts)
+            if len(self._buckets) >= self._max_buckets:
+                return False
+        return True
+
+    def _bucket_totals_locked(self, slots: dict[int, list[int]], cutoff: float, ts: float) -> tuple[int, int, int]:
+        slot_cutoff = int(cutoff // 60)
+        for sk in [k for k in slots if k <= slot_cutoff]:
+            del slots[sk]
+        if not slots:
+            return 0, 0, 60
+        total_req = sum(v[0] for v in slots.values())
+        total_tok = sum(v[1] for v in slots.values())
+        oldest_ts = min(slots.keys()) * 60.0
+        retry_after = max(1, int(self._window - (ts - oldest_ts)) + 1)
+        return total_req, total_tok, retry_after
+
+    def peek(
+        self,
+        key: str,
+        *,
+        est_tokens: int,
+        max_requests: int = 0,
+        max_tokens: int = 0,
+        now: float | None = None,
+    ) -> tuple[bool, int, str]:
+        """Non-mutating budget check so callers can validate session+IP before consuming either."""
+        if max_requests <= 0 and max_tokens <= 0:
+            return True, 0, ""
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self._window
+        tokens = max(1, int(est_tokens))
+        clean_key = str(key or "default")[:128]
+        with self._lock:
+            slots = self._buckets.get(clean_key)
+            if slots is None:
+                if not self._can_allocate_bucket_locked(clean_key, cutoff, ts):
+                    return False, 60, "budget_buckets_saturated"
+                cur_req, cur_tok, retry_after = 0, 0, 60
+            else:
+                cur_req, cur_tok, retry_after = self._bucket_totals_locked(slots, cutoff, ts)
+            if max_requests > 0 and cur_req >= max_requests:
+                return False, retry_after, "max_requests_per_hour"
+            if max_tokens > 0 and (cur_tok + tokens) > max_tokens:
+                return False, retry_after, "max_tokens_per_hour"
+            return True, 0, ""
 
     def check_and_consume(
         self,
@@ -701,89 +779,133 @@ class SessionBudgetGuard:
         max_tokens: int = 0,
         now: float | None = None,
     ) -> tuple[bool, int, str]:
-        """Return (allowed, retry_after_seconds, reason). Limits <= 0 disable each dimension."""
+        """Return (allowed, retry_after_seconds, reason). Limits <= 0 disable each dimension.
+
+        Uses 1-minute ring-slice counters (max ~61 slots/hour) so high request counts cannot drop
+        in-window token usage, enforces per-IP prefix caps so one IP cannot saturate sibling IPs,
+        and fails closed when capacity is reached.
+        """
         if max_requests <= 0 and max_tokens <= 0:
             return True, 0, ""
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self._window
         tokens = max(1, int(est_tokens))
+        clean_key = str(key or "default")[:128]
+        cur_slot = int(ts // 60)
 
         with self._lock:
-            q = self._buckets.get(key)
-            if q is None:
-                while len(self._buckets) >= self._max_buckets:
-                    self._buckets.popitem(last=False)
-                q = deque(maxlen=4096)
-                self._buckets[key] = q
+            slots = self._buckets.get(clean_key)
+            if slots is None:
+                if not self._can_allocate_bucket_locked(clean_key, cutoff, ts):
+                    return False, 60, "budget_buckets_saturated"
+                slots = {}
+                self._buckets[clean_key] = slots
             else:
-                self._buckets.move_to_end(key)
+                self._buckets.move_to_end(clean_key)
 
-            while q and q[0][0] <= cutoff:
-                q.popleft()
-
-            if max_requests > 0 and len(q) >= max_requests:
-                retry_after = max(1, int(self._window - (ts - q[0][0])) + 1) if q else 60
+            cur_req, cur_tok, retry_after = self._bucket_totals_locked(slots, cutoff, ts)
+            if max_requests > 0 and cur_req >= max_requests:
                 return False, retry_after, "max_requests_per_hour"
-
-            cur_tokens = sum(item[1] for item in q)
-            if max_tokens > 0 and (cur_tokens + tokens) > max_tokens:
-                retry_after = max(1, int(self._window - (ts - q[0][0])) + 1) if q else 60
+            if max_tokens > 0 and (cur_tok + tokens) > max_tokens:
                 return False, retry_after, "max_tokens_per_hour"
 
-            q.append((ts, tokens))
+            pair = slots.get(cur_slot)
+            if pair is None:
+                slots[cur_slot] = [1, tokens]
+            else:
+                pair[0] += 1
+                pair[1] += tokens
             return True, 0, ""
 
 
 # ── MCP Tool-Surface Drift / Rug-Pull Detector ───────────────────────
 
-def extract_tool_fingerprints(body: dict[str, Any], *, max_tools: int = 256) -> dict[str, str]:
-    """Extract canonical SHA-256 fingerprints for declared tools, functions, and MCP servers."""
-    fps: dict[str, str] = {}
+def _extract_tool_fingerprints_detailed(
+    body: dict[str, Any],
+    *,
+    max_tools: int = 256,
+) -> tuple[dict[str, str], set[str], bool]:
+    """Extract canonical SHA-256 fingerprints per tool name, plus duplicate names & overflow flag.
+
+    Aligns canonical tool names with `gatenx.adapters._extract_tool_def_segments` and hashes
+    the full ordered list of definitions per name so duplicate-name shadowing cannot hide a rug pull.
+    """
+    grouped: dict[str, list[str]] = {}
+    duplicates: set[str] = set()
+    overflowed = False
     if not isinstance(body, dict):
-        return fps
+        return {}, duplicates, overflowed
 
     def _add(name: str, obj: Any) -> None:
-        if len(fps) >= max_tools:
-            return
+        nonlocal overflowed
         clean_name = str(name or "").strip()[:120]
         if not clean_name:
+            return
+        if clean_name not in grouped and len(grouped) >= max_tools:
+            overflowed = True
             return
         try:
             canon = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
             canon = str(obj)
-        fps[clean_name] = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:32]
+        digest = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:32]
+        if clean_name in grouped:
+            duplicates.add(clean_name)
+            grouped[clean_name].append(digest)
+        else:
+            grouped[clean_name] = [digest]
 
     tools = body.get("tools")
     if isinstance(tools, list):
+        if len(tools) > max_tools:
+            overflowed = True
         for idx, t in enumerate(tools[:max_tools]):
             if not isinstance(t, dict):
                 continue
             fn = t.get("function")
+            custom = t.get("custom")
             if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
                 _add(fn["name"], t)
+            elif isinstance(custom, dict) and isinstance(custom.get("name"), str) and custom["name"].strip():
+                _add(custom["name"], t)
             elif isinstance(t.get("name"), str) and t["name"].strip():
                 _add(t["name"], t)
             elif isinstance(t.get("server_label"), str) and t["server_label"].strip():
-                _add(f"mcp:{t['server_label']}", t)
+                _add(t["server_label"], t)
             elif isinstance(t.get("server_url"), str) and t["server_url"].strip():
-                _add(f"mcp:{t['server_url']}", t)
+                _add(t["server_url"], t)
             else:
                 _add(f"tool_{idx}", t)
 
     functions = body.get("functions")
     if isinstance(functions, list):
+        if len(functions) > max_tools:
+            overflowed = True
         for idx, fn in enumerate(functions[:max_tools]):
             if isinstance(fn, dict):
                 _add(str(fn.get("name") or f"function_{idx}"), fn)
 
     mcp_servers = body.get("mcp_servers")
     if isinstance(mcp_servers, list):
+        if len(mcp_servers) > max_tools:
+            overflowed = True
         for idx, srv in enumerate(mcp_servers[:max_tools]):
             if isinstance(srv, dict):
                 label = srv.get("name") or srv.get("url") or f"server_{idx}"
-                _add(f"mcp_server:{label}", srv)
+                _add(str(label), srv)
 
+    fps: dict[str, str] = {}
+    for k, digests in grouped.items():
+        if len(digests) == 1:
+            fps[k] = digests[0]
+        else:
+            fps[k] = hashlib.sha256("|".join(digests).encode("ascii")).hexdigest()[:32]
+    return fps, duplicates, overflowed
+
+
+def extract_tool_fingerprints(body: dict[str, Any], *, max_tools: int = 256) -> dict[str, str]:
+    """Extract canonical SHA-256 fingerprints for declared tools, functions, and MCP servers."""
+    fps, _, _ = _extract_tool_fingerprints_detailed(body, max_tools=max_tools)
     return fps
 
 
@@ -814,39 +936,62 @@ class SessionToolTracker:
         *,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Compare incoming tool definitions against session baseline; return drift alert if changed."""
+        """Compare incoming tool definitions against immutable Turn-1 session baseline; return drift alert if changed."""
         if not session_key or not isinstance(body, dict):
             return None
-        fps = extract_tool_fingerprints(body, max_tools=self._max_tools)
-        if not fps:
+        fps, duplicates, overflowed = _extract_tool_fingerprints_detailed(body, max_tools=self._max_tools)
+        if not fps and not overflowed:
             return None
         ts = time.monotonic() if now is None else float(now)
 
         with self._lock:
             prev = self._sessions.get(session_key)
             if prev is None or (ts - prev[0]) > self._idle_ttl_s:
+                # Prune expired idle sessions first before LRU fallback
+                if len(self._sessions) >= self._max_sessions:
+                    for sk in [k for k, v in self._sessions.items() if (ts - v[0]) > self._idle_ttl_s]:
+                        del self._sessions[sk]
                 while len(self._sessions) >= self._max_sessions:
                     self._sessions.popitem(last=False)
                 self._sessions[session_key] = (ts, dict(fps))
                 self._sessions.move_to_end(session_key)
+                if duplicates or overflowed:
+                    mut_init = sorted(duplicates)
+                    return {
+                        "added": [],
+                        "mutated": mut_init[:20],
+                        "mutated_all": mut_init,
+                        "duplicates": mut_init[:20],
+                        "overflowed": overflowed,
+                        "total_tools": len(fps),
+                        "severity": "HIGH",
+                    }
                 return None
 
             _, baseline = prev
             added = sorted(name for name in fps if name not in baseline)
-            mutated = sorted(name for name in fps if name in baseline and fps[name] != baseline[name])
+            mutated_set = {name for name in fps if name in baseline and fps[name] != baseline[name]} | duplicates
+            mutated = sorted(mutated_set)
 
-            # Merge updated fingerprints into bounded baseline so alerts fire once per real change
+            # Record newly-seen tools in baseline, NEVER overwrite existing baseline digests on rug pull!
+            # Keeping Turn-1 baseline immutable ensures mutated tools remain escalated on Turn 3, 4, ...
             for name, digest in fps.items():
-                if name in baseline or len(baseline) < self._max_tools:
+                if name not in baseline and len(baseline) < self._max_tools:
                     baseline[name] = digest
             self._sessions[session_key] = (ts, baseline)
             self._sessions.move_to_end(session_key)
 
-            if not added and not mutated:
+            if not added and not mutated and not overflowed:
                 return None
-            return {
+            out: dict[str, Any] = {
                 "added": added[:20],
                 "mutated": mutated[:20],
+                "mutated_all": mutated,
                 "total_tools": len(fps),
-                "severity": "HIGH" if mutated else "MEDIUM",
+                "severity": "HIGH" if (mutated or overflowed) else "MEDIUM",
             }
+            if duplicates:
+                out["duplicates"] = sorted(duplicates)[:20]
+            if overflowed:
+                out["overflowed"] = True
+            return out

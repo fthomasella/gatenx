@@ -241,6 +241,27 @@ MUTANTS: list[tuple[str, str, str, dict, list[str]]] = [
         {"return_value": ("", False)},
         ["tests.test_build_agent_traps.TestArchiveToStage1LiveProxyE2E.test_live_proxy_blocks_repo_bundle_when_stage1_strips_archive_text"],
     ),
+    (
+        "M32_envrc_line_scanner_bypass",
+        "Disable linear O(n) .envrc allowlist scanner",
+        "gatenx.artifact_scanner._scan_envrc_lines",
+        {"side_effect": lambda txt: (False, txt, txt)},
+        ["tests.test_build_agent_traps.TestCloudflareAuditClosureRegressions.test_envrc_no_redos_and_catches_shell_bypasses"],
+    ),
+    (
+        "M33_session_tool_tracker_immutable_baseline",
+        "Disable SessionToolTracker baseline drift detection",
+        "gatenx.guardrails.SessionToolTracker.check_and_update",
+        {"return_value": None},
+        ["tests.test_build_agent_traps.TestCloudflareAuditClosureRegressions.test_guardrails_session_tool_tracker_immutable_baseline_and_budget_guard_fail_closed"],
+    ),
+    (
+        "M34_budget_guard_saturation_fail_closed",
+        "Disable SessionBudgetGuard check_and_consume enforcement",
+        "gatenx.guardrails.SessionBudgetGuard.check_and_consume",
+        {"return_value": (True, 0, "")},
+        ["tests.test_build_agent_traps.TestCloudflareAuditClosureRegressions.test_guardrails_session_tool_tracker_immutable_baseline_and_budget_guard_fail_closed"],
+    ),
 ]
 
 

@@ -21,13 +21,17 @@ from gatenx.policy import load_policy
 from gatenx.status import sanitize_terminal_text
 
 _MAX_LINE_BYTES = 1_048_576  # 1 MB per JSONL line cap (OOM defense on untrusted logs)
-_ACTIVE_ATTACK_SIGS = frozenset({
-    "prompt_injection",
-    "goal_hijacking",
-    "data_exfiltration",
-    "privilege_escalation",
-    "artifact_trap",
-})
+try:
+    from gatenx.intel import _ACTIVE_ATTACK_SIGS as _ACTIVE_ATTACK_SIGS
+except Exception:
+    _ACTIVE_ATTACK_SIGS = frozenset({
+        "prompt_injection",
+        "goal_hijacking",
+        "data_exfiltration",
+        "command_injection",
+        "artifact_trap",
+        "structured_directive",
+    })
 
 
 def _extract_host(event: dict[str, Any]) -> str:
@@ -109,7 +113,11 @@ def simulate_verdict(event: dict[str, Any], policy: dict[str, Any]) -> str | Non
 
     if is_threat > strip_threshold and action_s > strip_threshold:
         if is_tool_source and not (
-            is_threat >= 0.88 or hijack_s >= 0.50 or has_active_attack or has_evasion
+            is_threat >= 0.88
+            or (is_threat >= 0.82 and action_s >= 0.82 and severity_s >= 0.85)
+            or hijack_s >= 0.50
+            or has_active_attack
+            or has_evasion
         ):
             action = "flag"
         else:
@@ -163,13 +171,22 @@ def measure_logs(paths: list[Path], *, max_events: int = 200_000) -> dict[str, A
         except OSError:
             continue
         files_read.append(sanitize_terminal_text(str(p), 240))
+        max_total_lines = max(1000, int(max_events) * 5)
+        lines_seen = 0
         try:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if events_scanned >= max_events:
+                while events_scanned < max_events and lines_seen < max_total_lines:
+                    line = f.readline(_MAX_LINE_BYTES + 1)
+                    if not line:
                         break
-                    if len(line) > _MAX_LINE_BYTES:
+                    lines_seen += 1
+                    if len(line) > _MAX_LINE_BYTES and not line.endswith("\n"):
+                        # Drain remainder of oversized line in bounded 64 KB chunks (no OOM)
                         malformed_lines += 1
+                        while True:
+                            chunk = f.readline(65_536)
+                            if not chunk or chunk.endswith("\n"):
+                                break
                         continue
                     line = line.strip()
                     if not line:
