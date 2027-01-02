@@ -2,6 +2,35 @@
 
 All notable changes to GateNx are documented in this file.
 
+## [0.4.1] — 2027-01-01
+
+Expanded inbound artifact and archive inspection, structured-directive prompt-injection detection, deep parser/runtime security hardening, and automated static security linting with empirical ReDoS fuzzing — maintaining **zero core dependencies** (100% Python stdlib core).
+
+### New Defenses & Coverage
+- **Build, Task, CI/CD, Dependency & Environment Trap Inspection (`gatenx.artifact_scanner`):**
+  - Added deterministic inspection for execution traps in `Makefile`, `Justfile`, `configure`, `CMakeLists.txt`, `tox.ini`, `noxfile.py`, `requirements*.txt`, `.envrc`, `.vscode/tasks.json`, `.vscode/settings.json`, and `.github/workflows/*.yml`.
+- **AI-Agent Config & Auto-Loaded Instruction File Defense (`gatenx.artifact_scanner`):**
+  - Added inspection for malicious hooks, commands, and hijacking instructions in `.claude/settings*.json`, `.mcp.json`, `.codex/config.toml`, `opencode.json`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `copilot-instructions.md`.
+- **Archive-to-Text Stage 1–3 Bridge (`gatenx.artifact_scanner`, `gatenx.scanner`):**
+  - Routed extracted text, documentation, config, and source members from downloaded `.zip` and `.tar*` archives through the Stage 1–3 prompt-injection pipeline using priority buckets and head+tail sampling, propagating `scan_truncated` so oversized archives never silently fast-path pass.
+- **Structured-Directive Injection Detection (`gatenx.intel`):**
+  - Added the `structured_directive` signature class to detect operational hijack directives embedded in structured forms, fields, and non-prose templates while preserving low false positives on benign security findings.
+
+### Security Hardening & Resilience
+- **Zero-ReDoS & Linear-Time Parsing (`gatenx.artifact_scanner`, `gatenx.intel`):**
+  - Replaced backtracking regular expressions and quadratic loops with linear-time parsers across environment, build, and comment scanners, backed by adversarial timing regression tests.
+- **Check-vs-Use Parity & Fail-Closed Bounds (`gatenx.artifact_scanner`, `gatenx.scanner`, `gatenx.gateway`, `gatenx.guardrails`, `gatenx.intel`):**
+  - Added POSIX line-continuation unwrapping, quote-aware comment stripping, structured stdlib config parsing (`json`, `tomllib`, `configparser`, `ast`) with fail-closed fallbacks, and evasion-marker-aware verdict cache keys.
+  - Enforced fail-closed overflow reporting, independent non-short-circuiting security checks, immutable Turn-1 MCP tool baselines, decompression before budget metering, and symmetric header stripping on all blocked responses.
+- **Bounded Log I/O (`gatenx.dashboard`, `gatenx.status`, `gatenx.measure`):**
+  - Replaced unbounded line iteration in JSONL log readers with bounded line reads and chunked draining to prevent memory exhaustion on malformed log entries.
+
+### Automated Verification & Engineering Governance
+- **Static Security Linter & Empirical ReDoS Fuzzer (`tests/security_lint.py`, `.github/workflows/ci.yml`, `setup.sh`, `Makefile`):**
+  - Added a zero-dependency automated gate verifying stdlib-only core imports, banned unsafe APIs, bounded log I/O, empirical ReDoS fuzzing across all compiled regexes in `gatenx/`, threat-model/registry consistency, and Artifact Shield dogfooding.
+- **Expanded Mutation Testing & Pre-Commit Gate (`tests/mutation_check.py`, `scripts/pre-commit-security.sh`, `AGENTS.md`, `CONTRIBUTING.md`):**
+  - Expanded security-gate mutation verification to 34 planted faults (`100%` kill rate) and added an installable local pre-commit security hook (`make install-hooks`) plus documented engineering invariants in `AGENTS.md`.
+
 ## [0.4.0] — 2026-12-29
 
 Behavioral defense upgrades (evidence corroboration, adaptive tarpit drift protection, MCP rug-pull detection, anti-Denial-of-Wallet budget guards, offline calibration CLI, and 28-mutant security-gate verification) plus deep runtime hardening — still **zero core dependencies** (100% Python stdlib core).
