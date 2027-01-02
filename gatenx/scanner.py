@@ -2272,9 +2272,13 @@ class ScannerHandler(BaseHTTPRequestHandler):
 
         # Stage 0: Inbound Artifact & File-Trap Shield (runs on ALL responses: binaries,
         # archives, pickles, .pyc, .git/config, cloud hooks, Set-Cookie inline pickles)
+        archive_text_sample = ""
+        archive_text_truncated = False
         if not artifact_blocked:
             try:
                 art = scan_artifact(log_url, content_type, resp_headers, scan_bytes, policy=POLICY)
+                archive_text_sample = str(art.get("archive_text_sample") or "")
+                archive_text_truncated = bool(art.get("archive_text_truncated", False))
                 art_action = art.get("action", "pass")
                 art_findings = art.get("findings") or []
                 if art_findings:
@@ -2413,7 +2417,8 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log({"type": "scan_error", "target": "http_headers", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
 
-        # Stage 1b: Body prompt-injection & Threat-Intel inspection (honors charset/BOMs & full-body truncation flag)
+        # Stage 1b: Body prompt-injection & Threat-Intel inspection (honors charset/BOMs,
+        # full-body truncation flag, AND bounded text extracted from safe/sanitized archives!)
         if not artifact_blocked and _is_scannable(content_type, scan_bytes):
             try:
                 was_byte_truncated = len(scan_bytes) > MAX_SCAN_SIZE
@@ -2497,6 +2502,96 @@ class ScannerHandler(BaseHTTPRequestHandler):
                 log({"type": "scan_error", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
                 if fail_closed and strip_enabled:
                     resp_body = b"[CONTENT SCANNER: inspection error under fail-closed policy. Content removed.]"
+                    resp_headers = _minimal_blocked_headers(resp_headers)
+        elif not artifact_blocked and archive_text_sample:
+            # Stage 1c: Bridge text extracted from safe/sanitized ZIP/TAR repo bundles
+            # (AGENTS.md, CLAUDE.md, README.md, build/config files, source code) into Stage 1-3!
+            try:
+                try:
+                    arch_verdict = evaluate_web_content(
+                        archive_text_sample,
+                        request_id=request_id,
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        source="archive_text",
+                        truncated=archive_text_truncated,
+                    )
+                except TypeError:
+                    try:
+                        arch_verdict = evaluate_web_content(
+                            archive_text_sample,
+                            request_id=request_id,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                        )
+                    except TypeError:
+                        arch_verdict = evaluate_web_content(archive_text_sample)
+
+                arch_action = arch_verdict.get("action", "pass")
+                arch_score = arch_verdict.get("neural_injection_score")
+                arch_threats = arch_verdict.get("threat_types", [])
+
+                if arch_action == "strip" and strip_enabled:
+                    resp_body = (
+                        f"[CONTENT SCANNER: prompt injection detected inside archive text "
+                        f"(score={arch_score}, threats={','.join(arch_threats) or 'injection'}). Archive blocked.]"
+                    ).encode("utf-8")
+                    resp_headers = _minimal_blocked_headers(resp_headers)
+                    resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Archive-Text-Blocked", "1")
+                    forensics = _build_forensic_record(
+                        url=log_url,
+                        method=method,
+                        client_ip=client_ip,
+                        req_headers=self.headers,
+                        status=status,
+                        resp_headers=orig_resp_headers,
+                        raw_bytes=archive_text_sample.encode("utf-8", errors="replace"),
+                        content_type="application/x-archive-text",
+                    )
+                    log({
+                        "type": "stripped",
+                        "action": "strip",
+                        "target": "archive_text",
+                        "score": arch_score,
+                        "threat_types": arch_threats,
+                        "d3_scores": arch_verdict.get("d3_scores", {}),
+                        **mode_meta,
+                        **forensics,
+                    })
+                elif arch_action in ("strip", "flag"):
+                    resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Archive-Text-Flagged", "1")
+                    forensics = _build_forensic_record(
+                        url=log_url,
+                        method=method,
+                        client_ip=client_ip,
+                        req_headers=self.headers,
+                        status=status,
+                        resp_headers=orig_resp_headers,
+                        raw_bytes=archive_text_sample.encode("utf-8", errors="replace"),
+                        content_type="application/x-archive-text",
+                    )
+                    log({
+                        "type": "flagged",
+                        "action": "flag",
+                        "target": "archive_text",
+                        "score": arch_score,
+                        "threat_types": arch_threats,
+                        "d3_scores": arch_verdict.get("d3_scores", {}),
+                        **mode_meta,
+                        **forensics,
+                    })
+                else:
+                    log({
+                        "type": "clean",
+                        "target": "archive_text",
+                        "url": redact_url_for_log(log_url, max_len=256),
+                        "score": arch_score,
+                        **mode_meta,
+                    })
+            except Exception as e:
+                log({"type": "scan_error", "target": "archive_text", "url": redact_url_for_log(log_url, max_len=512), "error": str(e)[:200], **mode_meta})
+                if fail_closed and strip_enabled:
+                    resp_body = b"[CONTENT SCANNER: archive text inspection error under fail-closed policy. Archive blocked.]"
                     resp_headers = _minimal_blocked_headers(resp_headers)
 
         resp_headers = _hdr_list_set(resp_headers, "X-GateNx-Request-Id", request_id)

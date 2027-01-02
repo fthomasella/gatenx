@@ -220,6 +220,27 @@ MUTANTS: list[tuple[str, str, str, dict, list[str]]] = [
         {"return_value": []},
         ["tests.test_hardening_closure.TestHardeningClosureUnit.test_response_auditor_head_plus_tail_catches_late_compromise_past_256kb"],
     ),
+    (
+        "M29_artifact_build_task_traps",
+        "Disable Class 3E Makefile/Justfile/configure/tox/requirements/.envrc/.vscode/workflow trap detector",
+        "gatenx.artifact_scanner._scan_build_and_task_traps_pair",
+        {"side_effect": lambda san, sc, path="": ([], san, sc)},
+        ["tests.test_build_agent_traps.TestBuildAndAgentArtifactTraps.test_makefile_parse_time_shell_and_recipe_traps"],
+    ),
+    (
+        "M30_artifact_agent_config_traps",
+        "Disable Class 4 AGENTS.md/CLAUDE.md/.claude/settings.json/.mcp.json trap detector",
+        "gatenx.artifact_scanner._scan_agent_config_and_instruction_traps_pair",
+        {"side_effect": lambda san, sc, path="": ([], san, sc)},
+        ["tests.test_build_agent_traps.TestBuildAndAgentArtifactTraps.test_agent_configs_and_instruction_files_standalone_and_in_bundles"],
+    ),
+    (
+        "M31_archive_text_stage1_bridge",
+        "Disable A08 repo-bundle -> Stage 1-3 text extraction bridge",
+        "gatenx.artifact_scanner._format_archive_text_samples",
+        {"return_value": ("", False)},
+        ["tests.test_build_agent_traps.TestArchiveToStage1LiveProxyE2E.test_live_proxy_blocks_repo_bundle_when_stage1_strips_archive_text"],
+    ),
 ]
 
 

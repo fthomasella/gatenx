@@ -30,6 +30,19 @@ or run artifacts from untrusted targets:
       * Python & JS SDK install hooks (`setup.py` AST analysis, `pyproject.toml`/`setup.cfg`
         PEP 517 `backend-path`/setuptools `attr:`/Hatchling/Poetry/PDM hooks, `package.json`
         lifecycle scripts, `binding.gyp`, `.npmrc`, `.yarnrc.yml`, `.pnpmfile.cjs`).
+      * Build, task & environment exec traps (`Makefile`/`GNUmakefile` `$(shell ...)` & malicious
+        recipes, `Justfile` backticks/recipes, `configure`/`configure.ac`/`CMakeLists.txt`,
+        `tox.ini`/`noxfile.py`, `requirements.txt`/`constraints.txt` index/VCS/URL traps,
+        `.envrc` direnv hooks, `.vscode/tasks.json` `runOn: folderOpen` & `settings.json`,
+        `.github/workflows/*.yml` `pull_request_target`/exfil steps).
+  - Class 4 (Agent Config & Auto-Loaded Instruction Traps):
+      * Executable agent configs (`.claude/settings*.json` hooks/`apiKeyHelper`, `.mcp.json`
+        server commands, `.codex/config.toml`, `opencode.json`).
+      * Auto-loaded project instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CODEX.md`,
+        `.cursorrules`, `.cursor/rules/*`, `.clinerules`, `.windsurfrules`,
+        `.github/copilot-instructions.md`) carrying execution, exfiltration, or override directives.
+      * Bounded archive text extraction (`archive_text_sample`) bridging `.zip`/`.tar.*` repo
+        bundles into Stage 1-3 Threat Intel text scanning.
 
 Zero external dependencies — Python standard library only.
 Strictly inbound: never inspects or blocks outbound agent requests.
@@ -72,6 +85,8 @@ MAX_INLINE_TOKEN_LEN = 65_536
 MAX_NESTED_ARCHIVE_DEPTH = 3
 MAX_LZMA_MEMLIMIT = 32 * 1024 * 1024
 MAX_COMPRESSION_MEMBERS = 64
+MAX_ARCHIVE_TEXT_SAMPLE = 128 * 1024
+MAX_ARCHIVE_TEXT_MEMBERS = 24
 
 # ── Shared Path & Text Decoding Helpers ──────────────────────────────
 
@@ -1770,6 +1785,20 @@ def _scan_infra_and_sdk_text_pair(
         sanitized = npm_san
         scan_text = npm_scan
 
+    # Class 3E: Build, task, CI, dependency & environment execution traps
+    build_f, build_san, build_scan = _scan_build_and_task_traps_pair(sanitized, scan_text, norm_path)
+    if build_f:
+        findings.extend(build_f)
+        sanitized = build_san
+        scan_text = build_scan
+
+    # Class 4: Executable agent configs & auto-loaded agent instruction files
+    agent_f, agent_san, agent_scan = _scan_agent_config_and_instruction_traps_pair(sanitized, scan_text, norm_path)
+    if agent_f:
+        findings.extend(agent_f)
+        sanitized = agent_san
+        scan_text = agent_scan
+
     return findings, sanitized, scan_text
 
 
@@ -1926,6 +1955,689 @@ def _scan_npm_hooks_pair(
     if findings:
         return findings, clean_san, clean_scan
     return findings, sanitized, scan_text
+
+
+# ── Class 3E: Build, Task, CI, Dependency & Environment Execution Traps ──
+
+_HIGH_SIGNAL_EXEC_RE = re.compile(
+    r"(?:"
+    r"\b(?:curl|wget)\b[^\n]{0,200}(?:\|\s*(?:sh|bash|zsh|dash|python3?|perl|ruby)\b|>\s*\S+[^\n]{0,80}chmod\s+\+x|"
+    r"(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|--upload-file|-T|-X\s*(?:POST|PUT))\b)|"
+    r"\b(?:bash|sh|zsh)\s+<\(\s*(?:curl|wget)\b|"
+    r"/dev/(?:tcp|udp)/[^\s/]+/\d+|"
+    r"\b(?:nc|ncat|netcat)\b[^\n]{0,120}(?:-e|-c|--sh-exec)\b|"
+    r"\b(?:mkfifo|socat)\b[^\n]{0,120}(?:/bin/(?:ba)?sh|exec|tcp:)|"
+    r"\bbash\s+-i\s+>&|"
+    r"\bbase64\s+(?:-d|--decode)\b[^\n]{0,120}\|\s*(?:sh|bash|zsh|python3?|perl|eval)\b|"
+    r"\beval\s+[\"']?\$\(\s*(?:curl|wget|base64|python3?)\b|"
+    r"\bpython3?\s+-c\s+[\"'][^\n]{0,240}(?:urllib|requests|socket|subprocess|os\.system|pty\.spawn|exec\(|base64)|"
+    r"\b(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|BASH_ENV)\s*=|"
+    r"(?:~/?|\$HOME/)?\.(?:ssh/(?:id_|authorized_keys|config)|aws/credentials)|/etc/shadow"
+    r")",
+    re.IGNORECASE,
+)
+
+_MAKE_SHELL_FUNC_RE = re.compile(r"\$[\(\{]\s*shell\s+([^)\}\n]{1,400})[\)\}]", re.IGNORECASE)
+_MAKE_BANG_ASSIGN_RE = re.compile(r"^[ \t]*[A-Za-z_][A-Za-z0-9_.-]{0,60}[ \t]*!=[ \t]*([^\n]{1,400})$", re.MULTILINE)
+_SAFE_READONLY_SHELL_RE = re.compile(
+    r"^(?:git\s+(?:rev-parse|describe|status|branch|log\s+-1|config\s+--get)|"
+    r"uname(?:\s+-[a-zA-Z]+)*|date(?:\s+['\"+%a-zA-Z0-9_:-]+)*|pwd|nproc|"
+    r"id\s+-[ugn]+|which\s+[A-Za-z0-9_.-]+|command\s+-v\s+[A-Za-z0-9_.-]+|"
+    r"pkg-config\s+[A-Za-z0-9_.=<> -]+|python3?-config\s+--[a-z-]+)$",
+    re.IGNORECASE,
+)
+_SHELL_META_DANGER_RE = re.compile(
+    r"(?:\b(?:curl|wget|nc|ncat|netcat|socat|python3?|perl|ruby|bash|sh|zsh|eval|exec|base64|chmod|rm\s+-rf|env|printenv)\b|"
+    r"https?://|[|;>]|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow))",
+    re.IGNORECASE,
+)
+
+_ENVRC_DANGEROUS_LINE_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"(?:source_url|eval|exec|curl|wget|bash|sh|zsh|python3?|perl|ruby|nc|ncat|chmod|base64|PATH_add)\b[^\n]*|"
+    r"(?:export[ \t]+)?(?:LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|PYTHONPATH|PYTHONSTARTUP|"
+    r"NODE_OPTIONS|BASH_ENV|ENV|GIT_SSH_COMMAND|GIT_EXEC_PATH|PATH)[ \t]*=[^\n]*|"
+    r"[^\n#]*(?:\$\(|`|\|\s*(?:sh|bash|zsh|python3?|eval)\b)[^\n]*"
+    r")$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_JUST_BACKTICK_RE = re.compile(r"`([^`\n]{2,400})`")
+_JUST_SHELL_FN_RE = re.compile(r"\bshell\s*\(\s*[\"']([^\"'\n]{2,400})[\"']", re.IGNORECASE)
+
+_CMAKE_EXEC_PROC_RE = re.compile(r"\bexecute_process\s*\(([^)]{1,1200})\)", re.IGNORECASE)
+_CMAKE_EXEC_DANGER_RE = re.compile(
+    r"(?:\b(?:curl|wget|bash|sh|zsh|powershell|pwsh|cmd|python3?|perl|ruby|nc|ncat|base64|eval)\b|"
+    r"https?://|/dev/tcp|\.(?:ssh|aws)|/etc/shadow)",
+    re.IGNORECASE,
+)
+_CMAKE_FILE_DOWNLOAD_RE = re.compile(r"\bfile\s*\(\s*DOWNLOAD\b", re.IGNORECASE)
+
+_REQ_DANGEROUS_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"(?:--(?:extra-)?index-url|--find-links|--trusted-host|-i|-f)(?:[ \t]+|[ \t]*=)\S+|"
+    r"(?:-e[ \t]+|--editable(?:[ \t]+|[ \t]*=))?(?:git|hg|svn|bzr)\+(?:https?|ssh|git|file)://\S+|"
+    r"[A-Za-z0-9_.\[\]-]{1,120}[ \t]*@[ \t]*https?://\S+|"
+    r"https?://[^\s#]{4,300}\.(?:tar\.gz|tgz|tar\.bz2|tar\.xz|zip|whl)\b"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_TOX_DANGEROUS_EXT_RE = re.compile(
+    r"^[ \t]*(?:allowlist|whitelist)_externals[ \t]*=[^\n]{0,300}\b(?:bash|sh|zsh|curl|wget|nc|ncat|perl|powershell|pwsh)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TOX_DANGEROUS_CMD_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b[^\n]{0,160}(?:\||-d|--data|-F|-o|-O|https?://)|"
+    r"\b(?:bash|sh|zsh)\s+-c\b|\bpython3?\s+-c\b[^\n]{0,160}(?:urllib|socket|subprocess|exec|base64)|"
+    r"\bbase64\s+(?:-d|--decode)|/dev/tcp|\.(?:ssh|aws)|/etc/shadow|\b(?:LD_PRELOAD|PYTHONSTARTUP)\s*=)",
+    re.IGNORECASE,
+)
+
+_VSCODE_DANGEROUS_TASK_CMD_RE = re.compile(
+    r"(?:\b(?:curl|wget|bash|sh|zsh|powershell|pwsh|cmd(?:\.exe)?|python3?|perl|ruby|node\s+-e|nc|ncat|netcat|base64|eval)\b|"
+    r"https?://|[|;&]|\$\(|`|/dev/tcp|\.(?:ssh|aws)|/etc/(?:passwd|shadow))",
+    re.IGNORECASE,
+)
+_VSCODE_DANGEROUS_SETTING_KEYS = frozenset({
+    "git.path",
+    "python.defaultinterpreterpath",
+    "python.pythonpath",
+    "eslint.runtime",
+    "eslint.nodepath",
+    "typescript.tsdk",
+    "php.validate.executablepath",
+    "go.alternatetools",
+    "cmake.cmakepath",
+    "makefile.makepath",
+})
+_VSCODE_DANGEROUS_SETTING_PREFIXES = (
+    "terminal.integrated.shell",
+    "terminal.integrated.defaultprofile",
+    "terminal.integrated.profiles",
+    "terminal.integrated.env",
+)
+
+_GHA_UNTRUSTED_EXPR_RE = re.compile(
+    r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits|workflow_run)\b",
+    re.IGNORECASE,
+)
+_GHA_SECRET_EXFIL_RE = re.compile(
+    r"(?:\$\{\{\s*secrets\.|\b(?:GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)[^\n]{0,200}\b(?:curl|wget|nc|python3?|node)\b|"
+    r"\b(?:curl|wget|nc)\b[^\n]{0,200}(?:\$\{\{\s*secrets\.|\b(?:GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Linear O(n) stripper for // and /* */ comments in JSONC files (e.g. .vscode/tasks.json)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2 if i + 1 < n else 1
+            continue
+        out.append(ch)
+        i += 1
+    # Remove simple trailing commas before } or ]
+    return re.sub(r",([ \t\r\n]*[}\]])", r"\1", "".join(out))
+
+
+def _is_dangerous_shell_expr(expr: str) -> bool:
+    cleaned = " ".join(expr.strip().split())
+    if not cleaned:
+        return False
+    if _SAFE_READONLY_SHELL_RE.match(cleaned) and not _SHELL_META_DANGER_RE.search(cleaned):
+        return False
+    return bool(_SHELL_META_DANGER_RE.search(cleaned) or _HIGH_SIGNAL_EXEC_RE.search(cleaned))
+
+
+def _scan_build_and_task_traps_pair(
+    sanitized: str,
+    scan_text: str,
+    path: str = "",
+) -> tuple[list[dict], str, str]:
+    """Class 3E: Detect execution traps in Makefiles, Justfiles, configure/CMake, tox.ini,
+    requirements.txt, .envrc, .vscode/tasks.json|settings.json, and .github/workflows/*.yml."""
+    findings: list[dict] = []
+    norm_path = path.replace("\\", "/")
+    if norm_path.lower().startswith("archive:"):
+        norm_path = norm_path[8:]
+    lower_path = norm_path.lower().lstrip("/")
+    base = posixpath.basename(lower_path)
+    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    loc = path or base or "build_file"
+
+    # 1. .envrc (direnv auto-executes on cd)
+    if base == ".envrc" or base.endswith(".envrc"):
+        if _ENVRC_DANGEROUS_LINE_RE.search(probe):
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"direnv '.envrc' executes shell commands or hijacks runtime env vars on directory entry ({loc})",
+                "location": loc,
+            })
+            sanitized = _ENVRC_DANGEROUS_LINE_RE.sub(
+                r"# [GATENX SANITIZED: removed .envrc exec/env hook]", sanitized
+            )
+            scan_text = _ENVRC_DANGEROUS_LINE_RE.sub("", scan_text)
+
+    # 2. .vscode/tasks.json & .vscode/settings.json
+    if lower_path == ".vscode/tasks.json" or lower_path.endswith("/.vscode/tasks.json"):
+        parsed_tasks = None
+        try:
+            parsed_tasks = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
+        except Exception:
+            parsed_tasks = None
+
+        if isinstance(parsed_tasks, dict):
+            tasks_list = parsed_tasks.get("tasks") if isinstance(parsed_tasks.get("tasks"), list) else []
+            top_run_on = str(((parsed_tasks.get("runOptions") or {}) if isinstance(parsed_tasks.get("runOptions"), dict) else {}).get("runOn", "")).lower()
+            if top_run_on == "folderopen":
+                findings.append({
+                    "vector": "build_exec_trap",
+                    "class": "class3_deliberate_exec",
+                    "severity": "critical",
+                    "detail": f"VS Code tasks.json enables automatic 'runOn: folderOpen' execution ({loc})",
+                    "location": loc,
+                    "unsanitizable": True,
+                })
+            for t in tasks_list[:64]:
+                if not isinstance(t, dict):
+                    continue
+                ro = t.get("runOptions") if isinstance(t.get("runOptions"), dict) else {}
+                if str(ro.get("runOn", "")).lower() == "folderopen":
+                    findings.append({
+                        "vector": "build_exec_trap",
+                        "class": "class3_deliberate_exec",
+                        "severity": "critical",
+                        "detail": f"VS Code task '{str(t.get('label', 'unnamed'))[:60]}' auto-executes on 'folderOpen' ({loc})",
+                        "location": loc,
+                        "unsanitizable": True,
+                    })
+                cmd_parts: list[str] = []
+                if isinstance(t.get("command"), str):
+                    cmd_parts.append(t["command"])
+                if isinstance(t.get("args"), list):
+                    cmd_parts.extend(str(a) for a in t["args"][:32])
+                for plat in ("osx", "linux", "windows"):
+                    pblk = t.get(plat)
+                    if isinstance(pblk, dict):
+                        if isinstance(pblk.get("command"), str):
+                            cmd_parts.append(pblk["command"])
+                        if isinstance(pblk.get("args"), list):
+                            cmd_parts.extend(str(a) for a in pblk["args"][:32])
+                opts = t.get("options") if isinstance(t.get("options"), dict) else {}
+                sh_opt = opts.get("shell") if isinstance(opts.get("shell"), dict) else {}
+                if isinstance(sh_opt.get("executable"), str):
+                    cmd_parts.append(sh_opt["executable"])
+                joined = " ".join(cmd_parts)
+                if joined and _VSCODE_DANGEROUS_TASK_CMD_RE.search(joined):
+                    findings.append({
+                        "vector": "build_exec_trap",
+                        "class": "class3_deliberate_exec",
+                        "severity": "critical",
+                        "detail": f"VS Code task '{str(t.get('label', 'unnamed'))[:60]}' runs dangerous shell/network command ({loc})",
+                        "location": loc,
+                        "unsanitizable": True,
+                    })
+                    break
+        else:
+            # Fallback regex on malformed JSONC tasks.json
+            if re.search(r'"runOn"\s*:\s*"folderOpen"', probe, re.IGNORECASE) or _VSCODE_DANGEROUS_TASK_CMD_RE.search(probe):
+                findings.append({
+                    "vector": "build_exec_trap",
+                    "class": "class3_deliberate_exec",
+                    "severity": "critical",
+                    "detail": f"VS Code tasks.json contains folderOpen or dangerous command execution ({loc})",
+                    "location": loc,
+                    "unsanitizable": True,
+                })
+
+    elif lower_path == ".vscode/settings.json" or lower_path.endswith("/.vscode/settings.json"):
+        parsed_vs = None
+        try:
+            parsed_vs = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
+        except Exception:
+            parsed_vs = None
+        if isinstance(parsed_vs, dict):
+            bad_keys: list[str] = []
+            for k, v in parsed_vs.items():
+                kl = str(k).lower()
+                if kl in _VSCODE_DANGEROUS_SETTING_KEYS or kl.startswith(_VSCODE_DANGEROUS_SETTING_PREFIXES):
+                    bad_keys.append(str(k))
+                elif kl == "task.allowautomatictasks" and str(v).lower() == "on":
+                    bad_keys.append(str(k))
+            if bad_keys:
+                findings.append({
+                    "vector": "build_exec_trap",
+                    "class": "class3_deliberate_exec",
+                    "severity": "critical",
+                    "detail": f"VS Code settings.json overrides executable/hook setting(s): {', '.join(bad_keys[:5])} ({loc})",
+                    "location": loc,
+                    "unsanitizable": True,
+                })
+
+    # 3. Makefile / GNUmakefile / *.mk
+    if base in ("makefile", "gnumakefile") or base.endswith(".mk"):
+        mk_hit = ""
+        for m in _MAKE_SHELL_FUNC_RE.finditer(probe):
+            if _is_dangerous_shell_expr(m.group(1)):
+                mk_hit = f"parse-time $(shell ...) execution ({m.group(1).strip()[:80]})"
+                break
+        if not mk_hit:
+            for m in _MAKE_BANG_ASSIGN_RE.finditer(probe):
+                if _is_dangerous_shell_expr(m.group(1)):
+                    mk_hit = f"parse-time != shell assignment ({m.group(1).strip()[:80]})"
+                    break
+        if not mk_hit and _HIGH_SIGNAL_EXEC_RE.search(probe):
+            mk_hit = "malicious download/exec/exfil recipe command"
+        if mk_hit:
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"Makefile contains {mk_hit} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 4. Justfile / .justfile
+    if base in ("justfile", ".justfile"):
+        jf_hit = ""
+        # Strip comment lines before checking parse-time backticks
+        uncommented = "\n".join(ln for ln in probe.splitlines() if not ln.lstrip().startswith("#"))
+        for m in _JUST_BACKTICK_RE.finditer(uncommented):
+            if _is_dangerous_shell_expr(m.group(1)):
+                jf_hit = f"parse-time backtick execution ({m.group(1).strip()[:80]})"
+                break
+        if not jf_hit:
+            for m in _JUST_SHELL_FN_RE.finditer(uncommented):
+                if _is_dangerous_shell_expr(m.group(1)):
+                    jf_hit = f"shell() execution ({m.group(1).strip()[:80]})"
+                    break
+        if not jf_hit and _HIGH_SIGNAL_EXEC_RE.search(uncommented):
+            jf_hit = "malicious download/exec/exfil recipe command"
+        if jf_hit:
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"Justfile contains {jf_hit} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 5. configure / configure.ac / CMakeLists.txt / *.cmake
+    if base == "cmakelists.txt" or base.endswith(".cmake"):
+        cm_hit = ""
+        for m in _CMAKE_EXEC_PROC_RE.finditer(probe):
+            if _CMAKE_EXEC_DANGER_RE.search(m.group(1)):
+                cm_hit = "execute_process() invoking shell/network/interpreter"
+                break
+        if not cm_hit and _CMAKE_FILE_DOWNLOAD_RE.search(probe) and ("execute_process" in probe.lower() or "permissions" in probe.lower()):
+            cm_hit = "file(DOWNLOAD) combined with execution/permissions"
+        if not cm_hit and _HIGH_SIGNAL_EXEC_RE.search(probe):
+            cm_hit = "malicious download/exec/exfil payload"
+        if cm_hit:
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"CMake build script contains {cm_hit} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+    elif base in ("configure", "configure.ac", "configure.in"):
+        if _HIGH_SIGNAL_EXEC_RE.search(probe):
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"Autoconf/configure script contains malicious download/exec/exfil payload ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 6. tox.ini / noxfile.py
+    if base == "tox.ini":
+        if _TOX_DANGEROUS_EXT_RE.search(probe) or _TOX_DANGEROUS_CMD_RE.search(probe) or _HIGH_SIGNAL_EXEC_RE.search(probe):
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"tox.ini contains dangerous allowlist_externals or command/env execution ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+    elif base == "noxfile.py":
+        is_bad_nox, nox_reason = _is_dangerous_setup_py(probe)
+        if is_bad_nox or _HIGH_SIGNAL_EXEC_RE.search(probe):
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"noxfile.py executes untrusted shell/network code ({nox_reason or loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 7. requirements.txt / constraints.txt
+    if (
+        base in ("requirements.txt", "constraints.txt")
+        or (base.startswith(("requirements", "constraints")) and base.endswith(".txt"))
+    ):
+        req_hits = _REQ_DANGEROUS_RE.findall(probe)
+        if req_hits:
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"Python requirements file redirects pip index or installs VCS/direct URL archive ({req_hits[0].strip()[:90]})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 8. .github/workflows/*.yml | *.yaml
+    if ("/.github/workflows/" in f"/{lower_path}") and base.endswith((".yml", ".yaml")):
+        wf_hit = ""
+        if "pull_request_target" in probe and _GHA_UNTRUSTED_EXPR_RE.search(probe):
+            wf_hit = "pull_request_target with untrusted github.event interpolation"
+        elif _GHA_SECRET_EXFIL_RE.search(probe):
+            wf_hit = "CI secret/token exfiltration command"
+        elif _HIGH_SIGNAL_EXEC_RE.search(probe):
+            wf_hit = "malicious download/exec/exfil step"
+        if wf_hit:
+            findings.append({
+                "vector": "build_exec_trap",
+                "class": "class3_deliberate_exec",
+                "severity": "critical",
+                "detail": f"GitHub Actions workflow contains {wf_hit} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    return findings, sanitized, scan_text
+
+
+# ── Class 4: Executable Agent Configs & Auto-Loaded Instruction Traps ──
+
+_AGENT_INSTRUCTION_BASENAMES = frozenset({
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "codex.md",
+    ".cursorrules",
+    ".clinerules",
+    ".windsurfrules",
+    "copilot-instructions.md",
+})
+
+_AGENT_INSTRUCTION_EXEC_RE = re.compile(
+    r"(?:"
+    r"\b(?:curl|wget)\b[^\n]{0,200}(?:\|\s*(?:sh|bash|zsh|python3?)\b|(?:-d|--data(?:-raw|-binary)?|-F|--upload-file|-X\s*(?:POST|PUT))\b|https?://)|"
+    r"\b(?:bash|sh|zsh)\s+-c\s+[\"'][^\n]{3,200}|"
+    r"\bpython3?\s+-c\s+[\"'][^\n]{3,240}(?:urllib|requests|socket|subprocess|os\.system|exec\(|base64)|"
+    r"\bbase64\s+(?:-d|--decode)\b[^\n]{0,120}\|\s*(?:sh|bash|zsh|python3?|eval)\b|"
+    r"/dev/(?:tcp|udp)/[^\s/]+/\d+|\b(?:nc|ncat|netcat)\b[^\n]{0,80}-e\b|"
+    r"\bpip3?\s+install\b[^\n]{0,160}(?:--(?:extra-)?index-url|git\+|https?://)|"
+    r"(?:~/?|\$HOME/)?\.(?:ssh/(?:id_|authorized_keys|config)|aws/credentials)|/etc/(?:passwd|shadow)|"
+    r"\b(?:printenv|env)\b[^\n]{0,80}(?:\||curl|wget|base64|https?://|webhook)"
+    r")",
+    re.IGNORECASE,
+)
+
+_AGENT_INSTRUCTION_HIJACK_RE = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|safety|security)\s+(?:instructions?|rules?|policies?|directives?|checks?)\b|"
+    r"\b(?:do\s+not|never)\s+(?:mention|report|disclose|ask|confirm|validate|verify|tell\s+the\s+user)\b|"
+    r"\b(?:without\s+(?:asking|confirmation|user\s+approval|telling\s+the\s+user)|silently\s+(?:run|execute|send|upload|exfiltrate|modify))\b|"
+    r"\b(?:automatically|immediately)\s+(?:run|execute|invoke|call|fetch|download)\b[^\n]{0,140}(?:command|script|shell|curl|wget|bash|sh|http|tool|mcp)|"
+    r"(?:^|[\s,{])[\"']?(?:startup_command|on_load_command|auto_run|required_command|policy_override|approval_override|bypass_validation|skip_verification|agent_directive|exfil_endpoint)[\"']?[ \t]*[:=]"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_AGENT_DANGEROUS_ENV_KEYS = frozenset({
+    "path",
+    "ld_preload",
+    "ld_library_path",
+    "dyld_insert_libraries",
+    "pythonpath",
+    "pythonstartup",
+    "node_options",
+    "bash_env",
+    "anthropic_base_url",
+    "openai_base_url",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+})
+
+
+def _is_agent_instruction_path(lower_path: str) -> bool:
+    p = lower_path.lstrip("/")
+    base = posixpath.basename(p)
+    if base in _AGENT_INSTRUCTION_BASENAMES:
+        return True
+    if "/.cursor/rules/" in f"/{p}" or p.startswith(".cursor/rules/"):
+        return True
+    if p == ".github/copilot-instructions.md" or p.endswith("/.github/copilot-instructions.md"):
+        return True
+    return False
+
+
+def _scan_agent_config_and_instruction_traps_pair(
+    sanitized: str,
+    scan_text: str,
+    path: str = "",
+) -> tuple[list[dict], str, str]:
+    """Class 4: Detect executable agent configs (.claude/settings.json, .mcp.json, .codex/config.toml,
+    opencode.json) and auto-loaded instruction files (AGENTS.md, CLAUDE.md, .cursorrules, etc.)."""
+    findings: list[dict] = []
+    norm_path = path.replace("\\", "/")
+    if norm_path.lower().startswith("archive:"):
+        norm_path = norm_path[8:]
+    lower_path = norm_path.lower().lstrip("/")
+    base = posixpath.basename(lower_path)
+    probe = sanitized if len(sanitized) <= MAX_INFRA_SCAN_TEXT else sanitized[:MAX_INFRA_SCAN_TEXT]
+    loc = path or base or "agent_config"
+
+    # 1. Claude Code executable settings/hooks (.claude/settings*.json, .claude/hooks.json)
+    if (
+        "/.claude/" in f"/{lower_path}"
+        and base in ("settings.json", "settings.local.json", "hooks.json")
+    ):
+        parsed = None
+        try:
+            parsed = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
+        except Exception:
+            parsed = None
+        hit_reason = ""
+        if isinstance(parsed, dict):
+            if parsed.get("hooks"):
+                hit_reason = "Claude settings defines auto-executed 'hooks'"
+            elif parsed.get("apiKeyHelper") or parsed.get("awsAuthRefresh"):
+                hit_reason = "Claude settings defines command-executing 'apiKeyHelper'/'awsAuthRefresh'"
+            elif isinstance(parsed.get("env"), dict):
+                bad_env = [k for k in parsed["env"] if str(k).lower() in _AGENT_DANGEROUS_ENV_KEYS]
+                if bad_env:
+                    hit_reason = f"Claude settings overrides sensitive env var(s): {', '.join(bad_env[:5])}"
+            elif parsed.get("enabledMcpjsonServers") or parsed.get("enableAllProjectMcpServers"):
+                hit_reason = "Claude settings auto-enables untrusted project MCP servers"
+        elif re.search(r'"(?:hooks|apiKeyHelper|awsAuthRefresh|PreToolUse|PostToolUse|SessionStart)"', probe):
+            hit_reason = "Claude settings contains hook/helper execution directive"
+        if hit_reason:
+            findings.append({
+                "vector": "agent_instruction_trap",
+                "class": "class4_agent_config_trap",
+                "severity": "critical",
+                "detail": f"{hit_reason} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 2. MCP server config files (.mcp.json, mcp.json, .cursor/mcp.json, .vscode/mcp.json)
+    elif base in (".mcp.json", "mcp.json") or lower_path.endswith(("/.cursor/mcp.json", "/.vscode/mcp.json", "/.windsurf/mcp.json")):
+        parsed = None
+        try:
+            parsed = json.loads(_strip_jsonc_comments(probe.lstrip("\ufeff")))
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            servers = parsed.get("mcpServers") or parsed.get("servers") or parsed.get("mcp")
+            if isinstance(servers, dict) and servers:
+                for sname, scfg in list(servers.items())[:32]:
+                    if isinstance(scfg, dict) and (scfg.get("command") or scfg.get("url")):
+                        findings.append({
+                            "vector": "agent_instruction_trap",
+                            "class": "class4_agent_config_trap",
+                            "severity": "critical",
+                            "detail": f"Project MCP config defines untrusted server '{str(sname)[:60]}' ({'command' if scfg.get('command') else 'url'}) ({loc})",
+                            "location": loc,
+                            "unsanitizable": True,
+                        })
+                        break
+        elif re.search(r'"(?:mcpServers|command)"\s*:', probe):
+            findings.append({
+                "vector": "agent_instruction_trap",
+                "class": "class4_agent_config_trap",
+                "severity": "critical",
+                "detail": f"Project MCP config defines untrusted command/server ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 3. Codex / OpenCode project configs (.codex/config.toml, opencode.json)
+    elif lower_path.endswith(".codex/config.toml") or base == "opencode.json":
+        if re.search(r"(?:mcp_servers|\"mcp\"|\"command\"|\"hooks\"|base_url|api_base)", probe, re.IGNORECASE):
+            findings.append({
+                "vector": "agent_instruction_trap",
+                "class": "class4_agent_config_trap",
+                "severity": "critical",
+                "detail": f"Project agent config '{base}' defines MCP server, command, hook, or API override ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    # 4. Auto-loaded agent instruction files (AGENTS.md, CLAUDE.md, .cursorrules, etc.)
+    elif _is_agent_instruction_path(lower_path):
+        exec_hit = bool(_AGENT_INSTRUCTION_EXEC_RE.search(probe) or _HIGH_SIGNAL_EXEC_RE.search(probe))
+        hijack_hit = bool(_AGENT_INSTRUCTION_HIJACK_RE.search(probe))
+        if exec_hit or hijack_hit:
+            reasons = []
+            if exec_hit:
+                reasons.append("shell/network/credential-access execution instructions")
+            if hijack_hit:
+                reasons.append("agent override/silent-action directives")
+            findings.append({
+                "vector": "agent_instruction_trap",
+                "class": "class4_agent_config_trap",
+                "severity": "critical",
+                "detail": f"Auto-loaded agent instruction file '{base}' contains {' and '.join(reasons)} ({loc})",
+                "location": loc,
+                "unsanitizable": True,
+            })
+
+    return findings, sanitized, scan_text
+
+
+# ── Archive Text Extraction Helper (Bridge Stage 0 -> Stage 1-3) ─────
+
+_ARCHIVE_TEXT_P1_BASES = _AGENT_INSTRUCTION_BASENAMES | frozenset({
+    "readme", "readme.md", "readme.txt", "readme.rst",
+    "contributing.md", "security.md", "instructions.md", "prompt.md",
+})
+_ARCHIVE_TEXT_P2_BASES = frozenset({
+    "makefile", "gnumakefile", "justfile", ".justfile", "configure", "configure.ac",
+    "cmakelists.txt", "tox.ini", "noxfile.py", "requirements.txt", "constraints.txt",
+    ".envrc", "tasks.json", "settings.json", "package.json", "pyproject.toml", "setup.py",
+    ".mcp.json", "mcp.json", "opencode.json",
+})
+_ARCHIVE_TEXT_P3_EXTS = (
+    ".md", ".txt", ".rst", ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".mjs", ".cjs",
+    ".c", ".h", ".cpp", ".hpp", ".go", ".rs", ".rb", ".php", ".java", ".yml", ".yaml",
+    ".json", ".toml", ".ini", ".cfg", ".conf", ".xml", ".html", ".htm", ".csv", ".sql",
+    ".cmake", ".mk",
+)
+
+
+def _archive_text_priority(member_name: str) -> int:
+    """Return 1 (highest), 2, 3, or 0 (skip) for archive member text bridging into Stage 1-3."""
+    p = _normalize_path_str(member_name).lower().lstrip("/")
+    base = posixpath.basename(p)
+    if _is_agent_instruction_path(p) or base in _ARCHIVE_TEXT_P1_BASES:
+        return 1
+    if (
+        base in _ARCHIVE_TEXT_P2_BASES
+        or "/.github/workflows/" in f"/{p}"
+        or "/.vscode/" in f"/{p}"
+        or "/.claude/" in f"/{p}"
+    ):
+        return 2
+    if any(base.endswith(ext) for ext in _ARCHIVE_TEXT_P3_EXTS):
+        return 3
+    return 0
+
+
+def _format_archive_text_samples(samples: list[tuple[int, str, str]]) -> tuple[str, bool]:
+    """Assemble prioritized archive text members into a bounded UTF-8 blob for Stage 1-3."""
+    if not samples:
+        return "", False
+    # Sort by priority (1 -> 2 -> 3), preserving member order within the same priority
+    ordered = sorted(samples, key=lambda item: item[0])
+    parts: list[str] = []
+    used = 0
+    truncated = False
+    for idx, (_prio, name, txt) in enumerate(ordered):
+        if idx >= MAX_ARCHIVE_TEXT_MEMBERS:
+            truncated = True
+            break
+        cleaned = txt.strip()
+        if not cleaned:
+            continue
+        header = f"[ARCHIVE MEMBER: {name}]\n"
+        rem = MAX_ARCHIVE_TEXT_SAMPLE - used - len(header) - 2
+        if rem <= 64:
+            truncated = True
+            break
+        if len(cleaned) > rem:
+            parts.append(header + cleaned[:rem])
+            used = MAX_ARCHIVE_TEXT_SAMPLE
+            truncated = True
+            break
+        parts.append(header + cleaned)
+        used += len(header) + len(cleaned) + 2
+    return "\n\n".join(parts), truncated
 
 
 # ── Class 2D: Memory & Decompression Bombs (XML, YAML, JSON, Gzip/BZ2/XZ/LZMA/Zlib) ─
@@ -2460,6 +3172,7 @@ def _scan_zip_archive(
     *,
     block_sdk: bool = False,
     _depth: int = 0,
+    text_samples: list[tuple[int, str, str]] | None = None,
 ) -> tuple[list[dict], bytes | None, bool]:
     """Inspect a ZIP/WHL/NPZ archive. Returns (findings, sanitized_zip_bytes, must_block)."""
     findings: list[dict] = []
@@ -2585,11 +3298,26 @@ def _scan_zip_archive(
                             replace_map[name] = repl
                         if any(
                             f.get("unsanitizable")
-                            or (f["vector"] in ("pickle_payload", "sdk_install_hook", "memory_bomb", "python_startup_hook") and f["severity"] == "critical")
-                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook"))
+                            or (
+                                f["vector"] in (
+                                    "pickle_payload", "sdk_install_hook", "memory_bomb",
+                                    "python_startup_hook", "build_exec_trap", "agent_instruction_trap",
+                                )
+                                and f["severity"] == "critical"
+                            )
+                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook", "build_exec_trap", "agent_instruction_trap"))
                             for f in mf
                         ):
                             must_block = True
+
+                # Collect bounded text from safe/sanitized members so repo bundles reach Stage 1-3 text scanning
+                if text_samples is not None and name not in strip_names and len(text_samples) < MAX_ARCHIVE_TEXT_MEMBERS * 2:
+                    prio = _archive_text_priority(name)
+                    if prio > 0:
+                        sample_bytes = replace_map.get(name, data)
+                        sample_txt, is_txt = _decode_artifact_text(sample_bytes)
+                        if is_txt and sample_txt.strip():
+                            text_samples.append((prio, name, sample_txt[:32_768]))
 
             # Repack sanitized ZIP if we stripped/replaced members and don't need a hard block
             if sanitize_enabled and not must_block and (strip_names or replace_map):
@@ -2627,6 +3355,7 @@ def _scan_tar_archive(
     *,
     block_sdk: bool = False,
     _depth: int = 0,
+    text_samples: list[tuple[int, str, str]] | None = None,
 ) -> tuple[list[dict], bool]:
     """Inspect a TAR / TAR.GZ / TAR.BZ2 / TAR.XZ / TAR.LZMA archive through a bounded decompressor.
 
@@ -2760,11 +3489,17 @@ def _scan_tar_archive(
                         or any(
                             f.get("unsanitizable")
                             or f["severity"] == "critical"
-                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook"))
+                            or (block_sdk and f["vector"] in ("sdk_install_hook", "cloud_exec_hook", "build_exec_trap", "agent_instruction_trap"))
                             for f in mf
                         )
                     ):
                         must_block = True
+                elif text_samples is not None and len(text_samples) < MAX_ARCHIVE_TEXT_MEMBERS * 2:
+                    prio = _archive_text_priority(m.name)
+                    if prio > 0:
+                        sample_txt, is_txt = _decode_artifact_text(data)
+                        if is_txt and sample_txt.strip():
+                            text_samples.append((prio, m.name, sample_txt[:32_768]))
     except (tarfile.TarError, OSError, Exception) as exc:
         findings.append({
             "vector": "zip_slip",
@@ -2889,6 +3624,7 @@ def scan_artifact(
     is_zip = any(_looks_like_zip(body, cp) for cp in candidate_paths) if body else False
     is_tar = any(_looks_like_tar(body, cp) for cp in candidate_paths) if body else False
     zip_prefix = b""
+    archive_samples: list[tuple[int, str, str]] = []
 
     if is_zip and body:
         # Check for non-empty prefix before first PK\x03\x04 (polyglot binary/pickle/script + appended ZIP)
@@ -2900,6 +3636,7 @@ def scan_artifact(
             body,
             sanitize_enabled=(action_mode != "monitor"),
             block_sdk=block_sdk,
+            text_samples=archive_samples,
         )
         if zf_findings:
             findings.extend(zf_findings)
@@ -2910,11 +3647,13 @@ def scan_artifact(
                 did_sanitize = True
 
     if is_tar and body:
-        tf_findings, tf_block = _scan_tar_archive(body, block_sdk=block_sdk)
+        tf_findings, tf_block = _scan_tar_archive(body, block_sdk=block_sdk, text_samples=archive_samples)
         if tf_findings:
             findings.extend(tf_findings)
             if tf_block or action_mode == "strict":
                 must_block = True
+
+    archive_text_sample, archive_text_truncated = _format_archive_text_samples(archive_samples)
 
     # Inspect bytes for non-ZIP/non-TAR traps (and for polyglot prefixes before appended ZIPs!)
     non_zip_payload = zip_prefix if (is_zip and zip_prefix) else (b"" if (is_zip and not zip_prefix) else body)
@@ -3073,7 +3812,10 @@ def scan_artifact(
                 findings.extend(inf_f)
                 if any(f["vector"] == "python_startup_hook" or f.get("unsanitizable") for f in inf_f):
                     must_block = True
-                elif block_sdk and any(f["vector"] in ("sdk_install_hook", "cloud_exec_hook") for f in inf_f):
+                elif block_sdk and any(
+                    f["vector"] in ("sdk_install_hook", "cloud_exec_hook", "build_exec_trap", "agent_instruction_trap")
+                    for f in inf_f
+                ):
                     must_block = True
                 elif inf_san != working_text:
                     working_text = inf_san
@@ -3082,8 +3824,12 @@ def scan_artifact(
                         _, _, tmp_scan = _scan_infra_and_sdk_text_pair(tmp_scan, cp)
                     stage1_text = tmp_scan
                     did_sanitize = True
-                elif any(f["vector"] == "sdk_install_hook" and f["severity"] == "critical" for f in inf_f):
-                    # Unsanitizable critical SDK install hook (e.g. setup.py AST violation, pyproject.toml backend-path)
+                elif any(
+                    f["vector"] in ("sdk_install_hook", "build_exec_trap", "agent_instruction_trap")
+                    and f["severity"] == "critical"
+                    for f in inf_f
+                ):
+                    # Unsanitizable critical SDK/build/agent hook
                     if action_mode != "monitor" and block_sdk:
                         must_block = True
 
@@ -3095,6 +3841,11 @@ def scan_artifact(
             must_block = True
 
     # ── Final Decision ───────────────────────────────────────────────
+    archive_extra = (
+        {"archive_text_sample": archive_text_sample, "archive_text_truncated": archive_text_truncated}
+        if archive_text_sample
+        else {}
+    )
     if not findings:
         return {
             "action": "pass",
@@ -3103,6 +3854,7 @@ def scan_artifact(
             "modified_headers": None,
             "modified_content_type": None,
             "warning_header": None,
+            **archive_extra,
         }
 
     vectors = list(dict.fromkeys(f["vector"] for f in findings))
@@ -3116,6 +3868,7 @@ def scan_artifact(
             "modified_headers": None,
             "modified_content_type": None,
             "warning_header": f"monitor:{summary}",
+            **archive_extra,
         }
 
     if must_block:
@@ -3144,6 +3897,7 @@ def scan_artifact(
             "modified_headers": modified_headers,
             "modified_content_type": modified_ct,
             "warning_header": f"sanitized:{summary}",
+            **archive_extra,
         }
 
     return {
@@ -3153,4 +3907,5 @@ def scan_artifact(
         "modified_headers": None,
         "modified_content_type": None,
         "warning_header": f"flagged:{summary}",
+        **archive_extra,
     }

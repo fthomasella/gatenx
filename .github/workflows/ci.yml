@@ -88,8 +88,9 @@ jobs:
           python tests/test_v040_stage3_budget_mcp_drift.py -v
           python tests/test_v040_stage4_measure.py -v
           python tests/test_hardening_closure.py -v
+          python tests/test_build_agent_traps.py -v
 
-      - name: Run 28-Mutant Security Gate Mutation Check
+      - name: Run 31-Mutant Security Gate Mutation Check
         run: python tests/mutation_check.py
 
       - name: Verify package installation & CLI
