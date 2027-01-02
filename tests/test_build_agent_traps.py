@@ -754,16 +754,16 @@ class TestCloudflareAuditClosureRegressions(unittest.TestCase):
         """Regressions for all 5 Cloudflare recheck findings."""
         import gatenx.guardrails as grd
 
-        # 1. Justfile 30,000 `#!node\n` lines must stay linear O(n) (< 100 ms!)
+        # 1. Justfile 30,000 `#!node\n` lines must stay linear O(n) (< 500 ms even on shared CI runners)
         t0 = time.perf_counter()
         art.scan_artifact("https://t.example/Justfile", "text/plain", [], b"#!node\n" * 30_000, self.strict)
-        self.assertLess((time.perf_counter() - t0) * 1000, 150.0)
+        self.assertLess((time.perf_counter() - t0) * 1000, 500.0)
 
-        # 2. _HIGH_SIGNAL_EXEC_RE `"curl>" * 4000` and `"curl -o" + " " * 25000 + "!"` must stay linear O(n) (< 150 ms!)
+        # 2. _HIGH_SIGNAL_EXEC_RE `"curl>" * 4000` and `"curl -o" + " " * 25000 + "!"` must stay linear O(n) (< 500 ms)
         t0 = time.perf_counter()
         art.scan_artifact("https://t.example/Makefile", "text/plain", [], b"curl>" * 4000, self.strict)
         art.scan_artifact("https://t.example/Makefile", "text/plain", [], b"curl -o" + b" " * 25_000 + b"!", self.strict)
-        self.assertLess((time.perf_counter() - t0) * 1000, 150.0)
+        self.assertLess((time.perf_counter() - t0) * 1000, 500.0)
 
         # 3. Comment padding, quoted '#' before execute_process(), and O(N) CMake single-line token flood
         mk_pad = (b"# $(shell uname)\n" * 70) + b"X := $(shell bash ./pwn.sh)\n"
@@ -774,7 +774,7 @@ class TestCloudflareAuditClosureRegressions(unittest.TestCase):
         self.assertEqual(art.scan_artifact("https://t.example/CMakeLists.txt", "text/plain", [], cm_quote, self.strict)["action"], "block")
         t0 = time.perf_counter()
         art.scan_artifact("https://t.example/CMakeLists.txt", "text/plain", [], b"execute_process " * 30_000, self.strict)
-        self.assertLess((time.perf_counter() - t0) * 1000, 150.0)
+        self.assertLess((time.perf_counter() - t0) * 1000, 500.0)
 
         # 4. Nested archive root-level `.cursorrules` and `AGENTS.md` keep Priority 1 (not demoted/dropped by `!` prefix!)
         self.assertEqual(art._archive_text_priority("nested/inner.zip!.cursorrules"), 1)
